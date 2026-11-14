@@ -60,9 +60,10 @@ latch-тестами (harness `latch_part` уже есть); существую�
   (не 48!) — регресс-замок.
 - TC6 (latch поверх): TC1-сценарий + latch-продолжение (root_off(52)/root_off(48)
   → Latch, root_active == Some(48); полный отпуск → Release{48}).
-- TC7 (async-дозревание): on 67 → Sound 67-нормализованный; +55 → re-key на
-  нормализованный корень {55,67} — дозревание сохранено, только октава от
-  сплита.
+- TC7 (async-дозревание, review I2): on 67 → Sound{None, 55} (pc 7 →
+  нормализованный 55); +60 → {60,67} = 2 ноты → detect None → фолбэк
+  min_held 60 → нормализованный 48 → Sound{release: Some(55), note: 48} —
+  дозревание с re-key сохранено, октавы от сплита.
 - Негатив: POXY — bypass; ghost off — существующие ветки; диапазон 1..=127 —
   существующие root_mode тесты пересчитаны (нормализация с lo=0 даёт
   pc-в-нижней-октаве).
@@ -86,22 +87,31 @@ harness `latch_part` + установка `part.min_note/max_note` перед о
     fn root_octave_normalized_to_split_bottom() {
         let mut part = latch_part(crate::synth::events::NOTE_MODE_ROOT);
         part.min_note = 48; part.max_note = 72;
+        // RootDecision НЕ derives PartialEq — ассерты через matches!
+        // (house style, как в latch-тестах; review F1)
         // Аккорд у НИЗА сплита: 48 → Sound{None,48}; 52/55 → Suppress
         // (detect_root даёт тот же нормализованный таргет 48)
-        assert_eq!(part.root_on(48), RootDecision::Sound { release: None, note: 48 });
-        assert_eq!(part.root_on(52), RootDecision::Suppress);
-        assert_eq!(part.root_on(55), RootDecision::Suppress);
+        assert!(matches!(part.root_on(48),
+            RootDecision::Sound { release: None, note: 48 }));
+        assert!(matches!(part.root_on(52), RootDecision::Suppress));
+        assert!(matches!(part.root_on(55), RootDecision::Suppress));
         assert_eq!(part.root_active, Some(48));
         for n in [48, 52, 55] { part.root_off(n); }
         assert_eq!(part.root_active, None);
         // ТОТ ЖЕ аккорд у ВЕРХА сплита: 60 → RED (сейчас Sound{None,60});
-        assert_eq!(part.root_on(60), RootDecision::Sound { release: None, note: 48 }); // нормализация
-        assert_eq!(part.root_on(64), RootDecision::Suppress);
-        assert_eq!(part.root_on(67), RootDecision::Suppress);
+        assert!(matches!(part.root_on(60),
+            RootDecision::Sound { release: None, note: 48 })); // нормализация
+        assert!(matches!(part.root_on(64), RootDecision::Suppress));
+        assert!(matches!(part.root_on(67), RootDecision::Suppress));
         assert_eq!(part.root_active, Some(48));
-        // TC2 (F-мажор): полный отпуск → F-A-C (53/57/60) → Sound{None,53}
+        // TC2 (F-мажор): полный отпуск → F-A-C (53/57/60): 53 → Sound{None,53}
+        // (53 — единственная нота: fallback min_held, значение совпадает
+        // с detect-путём; review F2), 57/60 → Suppress
         for n in [60, 64, 67] { part.root_off(n); }
-        assert_eq!(part.root_on(53), RootDecision::Sound { release: None, note: 53 });
+        assert!(matches!(part.root_on(53),
+            RootDecision::Sound { release: None, note: 53 }));
+        assert!(matches!(part.root_on(57), RootDecision::Suppress));
+        assert!(matches!(part.root_on(60), RootDecision::Suppress));
     }
 ```
   (Walk-проверка: [48..=72], on 60/64/67 → min_held 60, detect C → таргет
@@ -136,20 +146,6 @@ harness `latch_part` + установка `part.min_note/max_note` перед о
             if t > hi { t -= 12; }
             target = t.clamp(lo, hi) as u8;
         }
-```rust
-            // Октава корня — ОТ СПЛИТА (юзер-решение 2026-11-09, канон
-            // аранжерных басов): pitch-class корня ставится в ближайшую к
-            // min_note октаву внутри [min_note, max_note]; позиция аккорда
-            // в сплите на бас не влияет.
-            let pc = (target % 12) as i16;
-            let (lo, hi) = (self.min_note as i16, self.max_note as i16);
-            let mut t = (lo / 12) * 12 + pc;
-            if t < lo { t += 12; }
-            if t > hi { t -= 12; }
-            target = t.clamp(lo, hi) as u8;
-```
-  (Bass-ветка — без нормализации; фолбэк detect_root → тоже нормализуется —
-  блок общий для Root-исхода.)
 - [ ] Step 2: visibility: `min_note`/`max_note` — уже pub(super)? (route_note_on
   читает их из tuple — поле доступно в part.rs всегда; проверка не нужна —
   обращение self.min_note внутри Part.)
