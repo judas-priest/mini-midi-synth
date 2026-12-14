@@ -2279,3 +2279,130 @@ fn program_change_applies_macros_and_arp() {
     assert!(e.arpeggiator.latch_enabled(), "PC must apply arp_latch");
     assert_eq!(e.parts[0].params.arp_gate, 0.8, "PC must swap part params");
 }
+
+// ── Footswitch CC 80-84 (plan 2026-12-04-footswitch) ──────────────────
+
+const FS_SR: f32 = 48_000.0;
+const FS_BLOCK: usize = 64;
+/// Blocks per 16th step at 120 BPM (см. master_rec_sync.rs: 94).
+fn fs_steps(blocks: usize) -> usize { blocks * 94 }
+fn fs_run(e: &mut SynthEngine, blocks: usize) {
+    let mut l = [0.0f32; FS_BLOCK];
+    let mut r = [0.0f32; FS_BLOCK];
+    for _ in 0..blocks { e.tick_block(&mut l, &mut r); }
+}
+
+#[test]
+fn fs_cc80_rec_toggles_quantized() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(5));
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert_eq!(
+        e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1,
+        "press: armed"
+    );
+    fs_run(&mut e, fs_steps(12)); // crosses the boundary → capture starts
+    assert_eq!(
+        e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 2,
+        "capturing at the boundary"
+    );
+    // Второе нажатие — закрыть на следующей границе (quantized close).
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert_eq!(
+        e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 3,
+        "finish pending"
+    );
+    fs_run(&mut e, fs_steps(16));
+    assert!(
+        matches!(e.looper.state, crate::synth::looper::LooperState::Playing),
+        "closed at the boundary"
+    );
+}
+
+#[test]
+fn fs_cc80_release_is_noop() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(3));
+    // Release (v0) до и во время записи — состояние не трогает.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 });
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 }); // press
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 }); // release
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1,
+        "release must not toggle");
+}
+
+#[test]
+fn fs_cc82_83_transpose_active_part() {
+    let mut e = SynthEngine::new(FS_SR);
+    assert_eq!(e.parts[0].transpose, 0, "fresh part transpose");
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 82, value: 127 });
+    assert_eq!(e.parts[0].transpose, -12, "CC82 → Oct Down");
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 127 });
+    assert_eq!(e.parts[0].transpose, 0, "CC83 → Oct Up");
+    // Клэмп на границе −24 (i16-арифметика, без i8-переполнения).
+    let _ = e.handle_control(ControlEvent::SetPartTranspose { part: 0, semitones: -24 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 82, value: 127 });
+    assert_eq!(e.parts[0].transpose, -24, "−24 − 12 clamps to −24");
+    // Release — no-op.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 0 });
+    assert_eq!(e.parts[0].transpose, -24);
+}
+
+#[test]
+fn fs_cc_octave_targets_active_part() {
+    let mut e = SynthEngine::new(FS_SR);
+    e.active_part.store(1, std::sync::atomic::Ordering::Relaxed);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 82, value: 127 });
+    assert_eq!(e.parts[1].transpose, -12, "active part transposed");
+    assert_eq!(e.parts[0].transpose, 0, "other part untouched");
+}
+
+#[test]
+fn fs_cc79_reaches_cc_map_not_intercepted() {
+    let mut e = SynthEngine::new(FS_SR);
+    let mut map = crate::cc_map::CcMap::default_map();
+    map.bindings[79] = Some(crate::cc_map::CcBinding {
+        param_key: "master_volume", min_val: 0.0, max_val: 1.0,
+        logarithmic: false, scope: crate::cc_map::ParamScope::Global,
+    });
+    let _ = e.handle_control(ControlEvent::SetCcMap { map: Box::new(map) });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 79, value: 127 });
+    assert!(
+        (e.global_params.master_volume - 1.0).abs() < 1e-4,
+        "CC79 must reach the cc_map path: got {}", e.global_params.master_volume
+    );
+}
+
+#[test]
+fn fs_cc84_noop_and_ch9_guarded() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(3));
+    // Негатив: drum-канал (ch9) не управляет — гвард ch9 раньше перехвата.
+    e.handle_event(MidiEvent::ControlChange { channel: 9, cc: 80, value: 127 });
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0);
+    // CC84 press — заглушка Noop до Task 4 (fs-mute): состояние не трогает.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 84, value: 127 });
+    assert_eq!(e.parts[0].transpose, 0);
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn fs_set_footswitch_actions_swaps_action() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(3));
+    // Переназначили A (CC80) на MUTE — press больше НЕ армит запись.
+    let _ = e.handle_control(ControlEvent::SetFootswitchActions([FS_MUTE, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP]));
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0,
+        "remapped CC80 must not arm recording");
+}

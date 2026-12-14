@@ -157,6 +157,7 @@ impl ScopeBuffer {
 mod events;
 pub use events::{ControlEvent, DrumParam, LoadPatchEvent, MidiEvent, NOTE_MODE_BASS, NOTE_MODE_POLY,
     NOTE_MODE_ROOT, ParamFeedback, PartFullState};
+pub use events::{FS_MUTE, FS_NOOP, FS_OCT_DOWN, FS_OCT_UP, FS_REC, FS_TAP_TEMPO};
 pub(crate) use events::{RootDecision, RootOff};
 // effective_pb/effective_mw: the engine path lives in part.rs; this re-export
 // is for tests.rs (`super::effective_pb`).
@@ -300,6 +301,10 @@ pub struct SynthEngine {
     /// #14): without it the drum sample hangs until panic. First delivered
     /// off clears the bit; a second off still reaches drums via seq_route==2.
     seq_drum_active: u16,
+    /// Действия кнопок футсвича — RT-копия, обновляется из GUI через
+    /// ControlEvent::SetFootswitchActions (config на GUI-потоке, читать
+    /// оттуда с RT нельзя). Индексы = CC 80-83, значения — FS_*-id.
+    fs_actions: [u8; 4],
 }
 
 mod cached_fx;
@@ -393,6 +398,8 @@ impl SynthEngine {
             midi_seq_buf: Vec::new(),
             seq_route: [0u8; 16],
             seq_drum_active: 0,
+            // Дефолт раскладки: A=Rec, B=Tap Tempo, C=Oct Down, D=Oct Up.
+            fs_actions: [FS_REC, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP],
         }
     }
 
@@ -776,6 +783,19 @@ impl SynthEngine {
     /// N целых циклов паттерна (сколько сыграл). Everything else (stopped
     /// sequencer, Steps=1, overdub from Playing, disarming) — прежнее
     /// немедленное поведение (Bars свободного режима не трогаются).
+    /// Футсвич Oct Down/Up: ABSOLUTE SetPartTranspose на активный парт
+    /// (transpose ± 12, клэмп −24..24 в i16-арифметике — i8-переполнение
+    /// паникует в debug при hand-edited state). GUI-канон −24..=24.
+    fn footswitch_transpose(&mut self, delta: i16) {
+        let part = self.active_part.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let cur = self.parts.get(part).map(|l| l.transpose);
+        if let Some(cur) = cur {
+            let next = (cur as i16 + delta).clamp(-24, 24) as i8;
+            // handle_control #[must_use]: возврат (RT-путь) игнорируем явно.
+            let _ = self.handle_control(ControlEvent::SetPartTranspose { part, semitones: next });
+        }
+    }
+
     pub fn master_toggle_record(&mut self) {
         let looper_rec = matches!(
             self.looper.state,
@@ -1212,6 +1232,23 @@ impl SynthEngine {
                 // Принятый side-effect: channel-9 CC исчезают из CcReceived
                 // GUI-фидбека — осознанно (CC-learn на drum-канале не фича).
                 if channel == 9 { return; }
+                // FootCtrlPlus (юзер 2026-12-04): CC 80-83 — действия ногой,
+                // CC84 — combo mute (Task 4 fs-mute). Перехват ДО
+                // cc_map/learn/CC1-4 (CC80-83 как mod-источники отключены —
+                // намеренно). press (value>=64) = действие, release (v0)
+                // проглатывается без действия.
+                if (80..=84).contains(&cc) {
+                    if value >= 64 {
+                        let action = if cc == 84 { FS_NOOP } else { self.fs_actions[(cc - 80) as usize] };
+                        match action {
+                            FS_REC => self.master_toggle_record(),
+                            FS_OCT_DOWN => self.footswitch_transpose(-12),
+                            FS_OCT_UP => self.footswitch_transpose(12),
+                            _ => {} // TAP_TEMPO — Task 3; MUTE — Task 4; NOOP — заглушка
+                        }
+                    }
+                    return;
+                }
                 // Check assignable mod sources (CC1..CC4)
                 for i in 0..4 {
                     if cc == self.cc_numbers[i] {
@@ -1359,6 +1396,7 @@ impl SynthEngine {
             | ControlEvent::MidiSeqSetTrackMute { .. }
             | ControlEvent::SetArpParams { .. }
             | ControlEvent::SetArpLatch { .. }
+            | ControlEvent::SetFootswitchActions(..)
             => self.hc_seq(event),
         }
     }
@@ -2137,6 +2175,7 @@ impl SynthEngine {
                 }
                 self.arpeggiator.set_latch(latch);
             }
+            ControlEvent::SetFootswitchActions(actions) => { self.fs_actions = actions; }
             _ => {}
         }
         // Every variant that owns heap memory returns early above; reaching

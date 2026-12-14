@@ -73,6 +73,16 @@ pub const NOTE_MODE_POLY: u8 = 0;
 pub const NOTE_MODE_BASS: u8 = 1;
 pub const NOTE_MODE_ROOT: u8 = 2;
 
+/// Действия кнопок футсвича M-Vave Chocolate Plus (CC 80-83 + комбо CC84).
+/// u8-идентификаторы для RT-копии `[u8; 4]` в движке; строковый каталог для
+/// Settings UI — config::FOOTSWITCH_ACTIONS (индексы = эти id).
+pub const FS_REC: u8 = 0;
+pub const FS_TAP_TEMPO: u8 = 1;
+pub const FS_OCT_DOWN: u8 = 2;
+pub const FS_OCT_UP: u8 = 3;
+pub const FS_MUTE: u8 = 4;
+pub const FS_NOOP: u8 = 5;
+
 /// Root-only gate decision for one note-on (TECHDEBT #6).
 pub(crate) enum RootDecision {
     /// Suppressed: an equal-or-lower key is already the sounding root.
@@ -258,6 +268,10 @@ pub enum ControlEvent {
     /// Arp latch (TECHDEBT 14.4): true — arp keeps playing after keys are
     /// released; false — a frozen latched set is stopped immediately.
     SetArpLatch { latch: bool },
+    /// Действия кнопок футсвича (CC 80-83): RT-копия движка. Copy-массив
+    /// через rtrb — без аллокаций (CC-хендлер живёт на аудио-потоке, config
+    /// на GUI-потоке читать оттуда нельзя).
+    SetFootswitchActions([u8; 4]),
 }
 
 impl ControlEvent {
