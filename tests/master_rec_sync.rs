@@ -462,6 +462,50 @@ fn sustain_events_recorded_and_replayed() {
     assert!(sus(&e), "педаль держится до записанного up");
     run(&mut e, steps(1)); // playback ~24064 > 18560: up сыгран
     assert!(!sus(&e), "реплей отпустил педаль (up ~тик 18560)");
+
+    // Стоп реплея МЕЖДУ down и up: луп обязан сам отпустить педаль (застрявший
+    // down иначе висит в атоме вечно — ноты повисают после key-release).
+    let _ = e.handle_control(ControlEvent::MasterStop);
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    run(&mut e, steps(2)); // playback ~12032: down сыгран, до up не дошли
+    assert!(sus(&e), "педаль нажата реплеем (down ~тик 6272)");
+    let _ = e.handle_control(ControlEvent::MasterStop); // стоп С педалью вниз
+    run(&mut e, steps(1)); // следующий тик: flush (64, 0, 255)
+    assert!(!sus(&e), "стоп реплея с педалью вниз отпустил sustain");
+}
+
+/// Overdub-реплей НЕ перезаписывает педальные события: базовый слой реплеит
+/// down/up поверх записи нового слоя — количество педальных событий в петле
+/// не растёт (иначе удваивалось бы на каждом проходе: apply_sustain в реплее,
+/// а не set_sustain — реплей мимо record_sustain).
+#[test]
+fn sustain_overdub_replay_does_not_rerecord_pedal() {
+    let mut e = engine();
+    capture_at_boundary(&mut e);
+    run(&mut e, steps(1)); // ~тик 6272
+    let _ = e.handle_control(ControlEvent::SetSustain { on: true }); // down ~6272
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 });
+    run(&mut e, steps(2)); // ~тик 18560
+    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // up ~18560
+    close_one_cycle(&mut e);
+    assert_eq!(pedal_events(&e).len(), 2, "база: down + up");
+    // Слой поверх базы: реплей базы прокручивает down/up ПОКА пишется слой
+    let _ = e.handle_control(ControlEvent::MasterOverdub);
+    run(&mut e, steps(16)); // граница: Overdubbing
+    run(&mut e, steps(1)); // ~тик 6272 слоя: базовый down реплеится
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 70, velocity: 100 });
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 70 }); // нота слоя
+    run(&mut e, steps(2)); // базовый up (~18560) реплеится поверх записи
+    let _ = e.handle_control(ControlEvent::MasterOverdub); // закрыть слой
+    run(&mut e, steps(16)); // граница: Playing
+    assert!(matches!(e.looper.state, LooperState::Playing), "слой закрыт");
+    assert_eq!(
+        pedal_events(&e).len(), 2,
+        "реплей педали не перезаписался в слой: {:?}",
+        pedal_events(&e)
+    );
+    assert_eq!(note_events(&e, 70, false).len(), 1, "нота слоя записана");
 }
 
 /// Рестираи той же ноты под педалью: никаких отложенных offs — каждый off

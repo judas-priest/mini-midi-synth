@@ -174,6 +174,13 @@ pub struct MidiLooper {
     // Track which layer produced each active note (for mute note-off)
     active_note_layers: [u8; 128],
     needs_note_offs: bool,  // true when stop() was called with active notes
+    /// Last replayed pedal state (tick() replay path). Lets stop() detect a
+    /// pedal left DOWN by the loop (see needs_sustain_off).
+    replay_sustain_on: bool,
+    /// true when stop() interrupted the loop with the replayed pedal down:
+    /// the next Idle tick flushes (64, 0, 255) so the shared sustain does not
+    /// stay stuck ON (notes would hang after key release).
+    needs_sustain_off: bool,
     recording_start_tick: u64, // global tick when recording started
     global_tick: u64,
     // Per-layer mute/solo
@@ -215,6 +222,8 @@ impl MidiLooper {
             active_notes: [255; 128],
             active_note_layers: [0; 128],
             needs_note_offs: false,
+            replay_sustain_on: false,
+            needs_sustain_off: false,
             recording_start_tick: 0,
             global_tick: 0,
             layer_mute: [false; 256],
@@ -407,6 +416,16 @@ impl MidiLooper {
 
     fn stop(&mut self) {
         self.state = LooperState::Idle;
+        // Transport stop with the REPLAYED pedal down: flush pedal-off on
+        // the next tick — nothing else emits (64, 0, 255), so the shared
+        // sustain would stay stuck ON and held notes would hang (review of
+        // cc6d7d2). Cosmetic cost accepted (DAW-canonical): if the physical
+        // pedal is genuinely down at stop, apply_sustain(false) desyncs the
+        // atom until the next press edge re-syncs it.
+        if self.replay_sustain_on {
+            self.needs_sustain_off = true;
+            self.replay_sustain_on = false;
+        }
         // Signal tick() to emit note-offs for any still-active notes
         if self.active_notes.iter().any(|&a| a != 255) {
             self.needs_note_offs = true;
@@ -445,6 +464,8 @@ impl MidiLooper {
         self.active_notes = [255; 128];
         self.active_note_layers = [0; 128];
         self.needs_note_offs = false;
+        self.replay_sustain_on = false;
+        self.needs_sustain_off = false;
         self.layer_mute = [false; 256];
         self.solo_layer = None;
         self.part_mutes = [false; MAX_LOOP_PARTS];
@@ -464,6 +485,8 @@ impl MidiLooper {
         self.playback_tick = 0;
         self.playback_cursor = 0;
         self.needs_note_offs = false;
+        self.replay_sustain_on = false;
+        self.needs_sustain_off = false;
         self.active_notes = [255; 128];
         self.active_note_layers = [0; 128];
         self.loop_length_ticks = loop_length_ticks;
@@ -683,6 +706,15 @@ impl MidiLooper {
                 }
                 self.needs_note_offs = false;
             }
+            // Flush a sustain left ON by the interrupted replay (stop()).
+            // Goes out on the pedal lane (note 64, part 255) — the engine's
+            // sentinel branch routes it to apply_sustain(false).
+            if self.needs_sustain_off {
+                if let Some(slot) = out.iter_mut().find(|e| e.2 == 255) {
+                    *slot = (64, 0, 255);
+                    self.needs_sustain_off = false;
+                }
+            }
             self.update_atoms();
             return out;
         }
@@ -730,6 +762,8 @@ impl MidiLooper {
             // real note-64 holder would be clobbered (boundary note-offs and
             // mute flush would go wrong).
             if e.part_id == 255 {
+                // Track the last replayed pedal state for stop()'s flush.
+                self.replay_sustain_on = e.velocity > 0;
                 out[count] = (e.note, e.velocity, e.part_id);
                 count += 1;
                 continue;
