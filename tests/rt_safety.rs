@@ -256,7 +256,7 @@ fn note_on_guarded_for_every_oscillator_family() {
         // 10.0 BandedWG     — KNOWN RED, see banded_wg_note_on_allocates
         (11.0, "AdditivePiano"), (12.0, "DrumSynth"),
         (13.0, "BassGuitar"),
-        // 14.0 BowedString  — KNOWN RED, see bowed_string_note_on_allocates
+        (14.0, "BowedString"),
         (15.0, "Brass"),
         (16.0, "PhaseDistortion"), (17.0, "Wavefolder"), (18.0, "ModalResonator"),
         (19.0, "HardSync"), (20.0, "Supersaw"), (21.0, "PianoModel"),
@@ -309,12 +309,6 @@ fn commuted_piano_note_on_allocates() {
 #[ignore = "KNOWN RED (2026-10-30): BandedWG note-on clobbers pool slots a..d (oscillator.rs:468/494-499, init_banded_wg:905) — up to 4x 28000 B freed inside the guard. TODO(S1): fix pool semantics, then un-ignore and re-add (10.0) to FAMILIES."]
 fn banded_wg_note_on_allocates() {
     red_family_cycle(10.0);
-}
-
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): BowedString note-on clobbers pool slots a+b (oscillator.rs:468/504-507, init_bowed_string:1521). TODO(S1): fix pool semantics, then un-ignore and re-add (14.0) to FAMILIES."]
-fn bowed_string_note_on_allocates() {
-    red_family_cycle(14.0);
 }
 
 /// Drum undo/redo round-trip (TC-DRUM, plan 2026-11-08-rt-allocations Task 1):
