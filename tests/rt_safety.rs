@@ -238,11 +238,12 @@ fn guarded_note_cycle(engine: &mut SynthEngine) {
 /// OscType 27 (Wavetable) is covered by the QW-batch plan
 /// (wavetable_note_on_does_not_allocate) and intentionally excluded here.
 ///
-/// KNOWN-RED families (2026-10-30, finding of audit S0) are NOT in this table:
-/// they each abort under the guard and are pinned by the ignored
-/// `*_note_on_allocates` tests below — 8 of the 29 families allocate/free on
-/// note-on today. TODO(S1): fix the pool-swap / voice-rebuild paths, move the
-/// entries back into FAMILIES and un-ignore the pins.
+/// Complete: all 30 OscType variants minus 27.0 (Wavetable, covered by the
+/// QW-batch test above) are in FAMILIES. The 8 KNOWN-RED families of audit S0
+/// (2026-10-30) were pinned by ignored `*_note_on_allocates` tests until the
+/// rt-allocations plan (2026-11-08) fixed the shared pool mechanism (swap-not-
+/// clobber), the Twist voice lifecycle and the drum undo/redo boxes — the
+/// pins are gone, everything below runs green inside the guard.
 #[test]
 fn note_on_guarded_for_every_oscillator_family() {
     // (osc_type value, family name) — OscType::from_param, oscillator.rs:95-126
@@ -275,20 +276,14 @@ fn note_on_guarded_for_every_oscillator_family() {
     }
 }
 
-// ── KNOWN-RED family pins (found 2026-10-30, audit S0 — NOT fixed here) ─────
+// ── Family note-on regression cycle (ex-KNOWN-RED pins, audit S0) ───────────
 //
-// Every test below is a RED finding of this suite: the family's note-on
-// aborts under assert_no_alloc (the abort message reports the layout of the
-// denied op — note that a forbidden DEALLOC of N bytes is also reported as
-// "memory allocation of N bytes failed"). Each pin documents the alloc site.
-// Do NOT fix prod code in this plan; TODO(S1) un-ignores them.
-//
-// Shared mechanism for the pool families (6/9/10/13/14/15/23): every note-on
-// runs Voice::init (voice.rs:249+) → Oscillator::reset/init_* →
-// reclaim_buffers (oscillator.rs:481) → return_buf (oscillator.rs:468),
-// which OVERWRITES the pool slot — dropping the previous pooled
-// Vec::with_capacity(MAX_DELAY = 7000 f32 = 28000 bytes) while the audio
-// guard is held. The pools need swap-not-clobber semantics (S1).
+// All eight pins created by audit S0 (2026-10-30) are fixed and folded back
+// into FAMILIES above: the pool families (6/9/10/13/14/15/23) by the
+// swap-not-clobber pools, Twist (29) by eager voice allocation. The harness
+// below is kept for the next family that turns RED under the guard —
+// reproducing is one `red_family_cycle(<type>)` away (a forbidden DEALLOC of
+// N bytes is reported by the guard as "memory allocation of N bytes failed").
 
 fn red_family_cycle(osc_type: f32) {
     let patch = init_patch_with(&[("osc_type", osc_type)]);
