@@ -1,6 +1,11 @@
 //! GUI interface using egui/eframe.
 
 mod params;
+mod params_osc;
+mod params_filter;
+mod params_env;
+mod params_lfo;
+mod params_matrix;
 mod drums;
 
 /// Parts per split zone (A: 0..N, B: N..2N)
@@ -385,8 +390,7 @@ impl App {
                 selected_sample_rate: c.config.audio.sample_rate,
                 selected_buffer_size: c.config.audio.buffer_size,
                 selected_midi_port: c.config.midi.port_name.clone(),
-                is_jack: c.is_jack,
-            },
+                is_jack: c.is_jack,            },
             drum_seq_ui: DrumSeqUi {
                 show_drums: false,
                 drum_patterns: [crate::synth::drum::DrumPattern::default(); 8],
@@ -414,6 +418,7 @@ impl App {
                 drum_prev_step: 0,
                 drum_beat_flash: None,
                 pat_window: 0,
+                pending_window_pattern: None,
                 drum_undo_atom: c.handles.drum_undo_atom,
                 drum_redo_atom: c.handles.drum_redo_atom,
                 drum_clear_confirm: None,
@@ -485,6 +490,9 @@ impl App {
                 fx_reset_confirm: None,
             },
             sf2_ui: Sf2Ui {
+                sf2_worker_rx: None,
+                sf2_loading: false,
+                sf2_pending_drums: None,
                 sf2_release_scale: c.config.ui.sf2_release_scale,
                 sf2_file_list: {
                     let scan = scan_sf2_files();
@@ -522,6 +530,8 @@ impl App {
                 inst_browser_scroll: false,
             },
             midi_seq_ui: MidiSeqUi {
+                midi_worker_rx: None,
+                midi_loading: false,
                 show_midi_seq: false,
                 midi_seq_path: String::new(),
                 midi_seq_tracks: Vec::new(),
@@ -643,6 +653,62 @@ impl eframe::App for App {
         self.audio_reconnect_ui.engine_trash_rx.drain();
         self.audio_reconnect_ui.cb_trash_rx.drain();
 
+        // SF2 worker poll (techdebt GUI I/O). Top-level and UNCONDITIONAL:
+        // the settings panel may be closed while a load is in flight —
+        // polling inside the panel would leave sf2_loading stuck forever.
+        if let Some(rx) = self.sf2_ui.sf2_worker_rx.take() {
+            match rx.try_recv() {
+                Ok((kind, name, res)) => {
+                    self.sf2_ui.sf2_loading = false;
+                    match res {
+                        Ok(sf) => self.apply_sf2_result(kind, name, sf),
+                        Err(e) => self.show_toast(format!("SF2 load failed: {e}"), ToastKind::Error),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.sf2_ui.sf2_worker_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.sf2_ui.sf2_loading = false;
+                    self.show_toast("SF2 loader thread died".to_string(), ToastKind::Error);
+                }
+            }
+            // Startup queue: drums SF2 was held back by the shared loading
+            // guard while keys parsed — load it now (cache hit if same file).
+            // Runs on Err too: a failed keys load must not swallow the drums.
+            if !self.sf2_ui.sf2_loading {
+                if let Some(idx) = self.sf2_ui.sf2_pending_drums.take() {
+                    self.load_sf2_drums(idx);
+                }
+            }
+        }
+
+        // MIDI worker poll — same top-level placement as the SF2 poll: the
+        // MIDI Seq panel may be closed while a parse is in flight.
+        if let Some(rx) = self.midi_seq_ui.midi_worker_rx.take() {
+            match rx.try_recv() {
+                Ok((_path, res)) => {
+                    self.midi_seq_ui.midi_loading = false;
+                    match res {
+                        Ok(data) => self.apply_midi_result(data),
+                        Err(e) => self.show_toast(e, ToastKind::Error),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.midi_seq_ui.midi_worker_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.midi_seq_ui.midi_loading = false;
+                    self.show_toast("MIDI loader thread died".to_string(), ToastKind::Error);
+                }
+            }
+        }
+
+        // Keep the UI responsive while worker loads are in flight.
+        if self.sf2_ui.sf2_loading || self.midi_seq_ui.midi_loading {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+
         // Pad performance switching (only when pad perf panel is open)
         if self.perf_ui.show_pad_perf {
             for i in 0..16u8 {
@@ -713,6 +779,16 @@ impl eframe::App for App {
         // truth — a queued switch applies at the boundary, and chain switches
         // happen in the engine, so the GUI never assigns this field directly.
         self.drum_seq_ui.drum_current_pattern = self.drum_seq_ui.drum_pattern_atom.load(Ordering::Relaxed);
+        // LED-window follows the CONFIRMED pattern (audit rhythm #20): the
+        // optimistic console actions only arm `pending_window_pattern`; the
+        // window moves here, once the engine atom confirms the switch (a
+        // dropped push leaves the window untouched). follow_start is
+        // idempotent — a pattern already inside the window is a no-op.
+        let atom_pattern = self.drum_seq_ui.drum_current_pattern;
+        if self.drum_seq_ui.pending_window_pattern == Some(atom_pattern) {
+            self.follow_window(atom_pattern as usize, false);
+            self.drum_seq_ui.pending_window_pattern = None;
+        }
         // Beat-1 flash: the step atom shows the NEXT step, so step 0 has just
         // sounded when the atom transitions 0 -> 1 while playing.
         let step_now = self.drum_seq_ui.drum_step_atom.load(Ordering::Relaxed);
@@ -1616,7 +1692,13 @@ impl App {
             let _ = self.core_state_ui.ctrl_tx.push(ControlEvent::SetSf2SampleOffset { ms: self.sf2_ui.sf2_sample_offset_ms });
         }
 
-        // Load SF2 from config if set
+        // Load SF2 from config if set.
+        // STARTUP-СЕМАНТИКА (techdebt GUI I/O): load_sf2_* now spawn worker
+        // threads — the window appears BEFORE the SF2 is parsed. The
+        // per-part SF2 modes/programs are pushed from apply_sf2_result and
+        // read the CURRENT self.parts, i.e. after the performance restore
+        // below; engine events stay FIFO, so the effective order matches the
+        // old synchronous path.
         // Keys SF2 (fallback to legacy file_path)
         let keys_path = self.core_state_ui.config.sf2.keys_file_path.clone()
             .or_else(|| self.core_state_ui.config.sf2.file_path.clone());
@@ -1627,12 +1709,18 @@ impl App {
                 self.load_sf2_keys(idx);
             }
         }
-        // Drums SF2
+        // Drums SF2 — queued behind an in-flight keys load: the shared
+        // sf2_loading guard would silently drop a direct call; the worker
+        // poll drains sf2_pending_drums once the keys result applied.
         if let Some(sf2_path) = self.core_state_ui.config.sf2.drums_file_path.clone() {
             let idx = self.find_or_add_sf2(&sf2_path);
             if let Some(idx) = idx {
                 self.sf2_ui.sf2_drums_selected = Some(idx);
-                self.load_sf2_drums(idx);
+                if self.sf2_ui.sf2_loading {
+                    self.sf2_ui.sf2_pending_drums = Some(idx);
+                } else {
+                    self.load_sf2_drums(idx);
+                }
             }
         }
 
@@ -2204,7 +2292,9 @@ impl App {
                 let idx = self.drum_seq_ui.pat_window + i;
                 if idx < 8 {
                     let _ = self.core_state_ui.ctrl_tx.push(crate::synth::ControlEvent::DrumSeqPattern { pattern: idx as u8 });
-                    self.follow_window(idx, false);
+                    // No optimistic window move: wait for the confirmed atom
+                    // (audit rhythm #20) so a dropped push cannot desync.
+                    self.drum_seq_ui.pending_window_pattern = Some(idx as u8);
                 }
             }
             led_console::Action::ToggleMute(i) => {
@@ -2253,8 +2343,9 @@ impl App {
                 let next = (self.drum_seq_ui.drum_current_pattern as i32 + dir).rem_euclid(8);
                 let _ = self.core_state_ui.ctrl_tx.push(crate::synth::ControlEvent::DrumSeqPattern { pattern: next as u8 });
                 // follow снапится на границу страницы — degenerate window 7
-                // больше не возникает (#50-фикс)
-                self.follow_window(next as usize, false);
+                // больше не возникает (#50-фикс). Сам follow — по
+                // подтверждённому атому (audit rhythm #20), не оптимистично.
+                self.drum_seq_ui.pending_window_pattern = Some(next as u8);
             }
             led_console::Action::PageBack => {
                 // ЧИСТОЕ листание: follow после paging притягивал окно к

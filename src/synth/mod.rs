@@ -24,6 +24,7 @@ pub mod graphic_eq;
 pub mod lfo;
 pub mod arpeggiator;
 pub mod looper;
+mod looper_capture;
 pub mod mod_matrix;
 pub mod ms_tool;
 pub mod mseg;
@@ -156,7 +157,7 @@ impl ScopeBuffer {
 mod events;
 pub use events::{ControlEvent, DrumParam, LoadPatchEvent, MidiEvent, NOTE_MODE_BASS, NOTE_MODE_POLY,
     NOTE_MODE_ROOT, ParamFeedback, PartFullState};
-pub(crate) use events::RootDecision;
+pub(crate) use events::{RootDecision, RootOff};
 // effective_pb/effective_mw: the engine path lives in part.rs; this re-export
 // is for tests.rs (`super::effective_pb`).
 #[allow(unused_imports)]
@@ -293,6 +294,12 @@ pub struct SynthEngine {
     /// 1 = SF2 took it, 2 = drums. Note-offs must follow the note-on's
     /// route, even if the track instrument changed mid-note.
     seq_route: [u8; 16],
+    /// Bitmask of MIDI-file channels with an ACTIVE seq drum note. Keeps the
+    /// note-off following the note-on's route even after an intermediate
+    /// non-drum note-on re-routed seq_route away from drums (audit rhythm
+    /// #14): without it the drum sample hangs until panic. First delivered
+    /// off clears the bit; a second off still reaches drums via seq_route==2.
+    seq_drum_active: u16,
 }
 
 mod cached_fx;
@@ -304,6 +311,12 @@ impl SynthEngine {
     pub fn sampler_voices_in_release(&mut self) -> usize {
         self.sampler.voices_in_release()
     }
+
+    /// Тест-аксессор #52а. НЕ для RT-пути.
+    pub fn seq_drum_active(&self) -> u16 { self.seq_drum_active }
+
+    /// Тест-аксессор #52а. НЕ для RT-пути.
+    pub fn seq_route_for_test(&self) -> [u8; 16] { self.seq_route }
 
     pub fn new(sample_rate: f32) -> Self {
         // All 8 parts pre-allocated; only part 0 enabled by default
@@ -379,6 +392,7 @@ impl SynthEngine {
             midi_player: midi_player::MidiPlayer::new(),
             midi_seq_buf: Vec::new(),
             seq_route: [0u8; 16],
+            seq_drum_active: 0,
         }
     }
 
@@ -543,23 +557,37 @@ impl SynthEngine {
         true
     }
 
-    /// Shared part note-off dispatch with note-mode re-keying. Offs skip the
+    /// Shared part note-off dispatch with note-mode gating. Offs skip the
     /// range check (matching today's behavior) so a range change mid-note
-    /// cannot orphan a voice.
+    /// cannot orphan a voice. Bass/Root latch (user decision 2026-11-08):
+    /// a partial chord release NEVER re-keys — the root sounds until every
+    /// key is up; re-key-on-release blocks are gone (release never
+    /// re-detects, arranger-bass canon).
     fn route_note_off(&mut self, i: usize, raw: u8) {
-        let (sf2_mode, transpose, gated, last_vel, old_root) = {
+        let (sf2_mode, transpose, gated) = {
             let p = &self.parts[i];
-            (p.sf2_mode, p.transpose, p.note_mode != NOTE_MODE_POLY,
-             p.last_velocity, p.root_active)
+            (p.sf2_mode, p.transpose, p.note_mode != NOTE_MODE_POLY)
         };
-        let next = self.parts[i].root_off(raw);
+        let next_root = self.parts[i].root_off(raw);
         let tr = |n: u8| (n as i16 + transpose as i16).clamp(0, 127) as u8;
         if sf2_mode {
+            if gated {
+                match next_root {
+                    RootOff::Latch => { return; } // корень звучит — off подавлен
+                    RootOff::Release { note } => {
+                        self.sampler.note_off(i, tr(note));
+                        return;
+                    }
+                    // POLY/ghost/arp — обычный off по raw.
+                    RootOff::Pass => { self.sampler.note_off(i, tr(raw)); return; }
+                }
+            }
             // Last-note priority: отпустили звучащую клавишу — вернуться к
-            // последней из оставшихся зажатых (re-trigger, канон Moog/SoS)
+            // последней из оставшихся зажатых (re-trigger, канон Moog/SoS).
+            // POLY-only: gated вернулся выше, latch не доходит сюда.
             let (mono, vel) = { let p = &self.parts[i];
                 (p.params.play_mode as u8 == 1 || p.params.play_mode as u8 == 2, p.last_velocity) };
-            if mono && self.parts[i].note_mode == crate::synth::NOTE_MODE_POLY {
+            if mono {
                 let part = &mut self.parts[i];
                 let had = part.sf2_mono_stack.iter().any(|&(n, _)| n == raw);
                 part.sf2_mono_stack.retain(|&(n, _)| n != raw);
@@ -572,38 +600,45 @@ impl SynthEngine {
                 return;
             }
             self.sampler.note_off(i, tr(raw));
-            // Re-key в Root-режиме: синтезированный корень (old) может быть
-            // ≠ raw — отпустить и его, иначе дрон под новой нотой.
-            if let (Some(n), Some(old)) = (next, old_root) {
-                if old != raw { self.sampler.note_off(i, tr(old)); }
-                self.sampler.note_on(i, tr(n), (last_vel * 127.0) as u8);
-            } else if let Some(n) = next {
-                self.sampler.note_on(i, tr(n), (last_vel * 127.0) as u8);
-            }
         } else {
-            self.parts[i].note_off(raw);
-            if gated {
-                // Bass-split semantics (TECHDEBT #6): key-up = the note is DONE.
-                // Force-release the root voice even when the pedal holds it and
-                // clear its sustained_notes flag — the pedal must not resurrect
-                // a bass root whose key the player has already let go (that
-                // would drone the old root under the re-keyed one). Same for
-                // the replaced root in route_note_on above. In Root mode the
-                // sounding root may be a synthesized target (not `raw`), so
-                // release the OLD root when the re-key moved it.
-                let part = &mut self.parts[i];
-                for v in &mut part.voices {
-                    if v.active && v.src_note == raw { v.note_off(); }
-                }
-                part.sustained_notes[raw as usize] = false;
-                if let (Some(n), Some(old)) = (next, old_root) {
-                    if old != raw {
-                        for v in &mut part.voices {
-                            if v.active && v.src_note == old { v.note_off(); }
-                        }
-                        part.sustained_notes[old as usize] = false;
+            match next_root {
+                // Корень звучит — off raw подавлен целиком. keys_down[raw]
+                // НАМЕРЕННО не чистится: release_pedal_held (part.rs) щадит
+                // latched корень = желаемое поведение; инвариант «keys_down =
+                // физические клавиши» нарушается здесь осознанно (review M4).
+                // Пин #24: force-release только на Release (ниже).
+                RootOff::Latch => {}
+                RootOff::Release { note } => {
+                    let part = &mut self.parts[i];
+                    for v in &mut part.voices {
+                        if v.active && v.src_note == note { v.note_off(); }
                     }
-                    part.note_on(n, (last_vel * 127.0) as u8);
+                    // Пин #24: педаль не resurrect-ит корень с отпущенной
+                    // клавишей — полный релиз глушит голос и чистит флаг
+                    // даже под pedal-held.
+                    part.sustained_notes[note as usize] = false;
+                    // Бывший хвост parts.note_off: lowest/highest_held для
+                    // key-track модуляций (review F2).
+                    part.update_held_range();
+                    // MSEG-релиз: чек из parts.note_off — прежний gated off
+                    // звал note_off, который делал этот чек; без него
+                    // MSEG-патч дронит после полного релиза (review I1).
+                    if !part.has_active_notes() {
+                        part.mseg1_state.release();
+                        part.mseg2_state.release();
+                    }
+                }
+                RootOff::Pass => {
+                    self.parts[i].note_off(raw);
+                    if gated {
+                        // Пин #24: педаль не resurrect-ит корень с отпущенной
+                        // клавишей (ghost/arp off в gated-режиме).
+                        let part = &mut self.parts[i];
+                        for v in &mut part.voices {
+                            if v.active && v.src_note == raw { v.note_off(); }
+                        }
+                        part.sustained_notes[raw as usize] = false;
+                    }
                 }
             }
         }
@@ -1157,6 +1192,10 @@ impl SynthEngine {
                         self.sampler.all_notes_off();
                     }
                     self.drum_engine.reset_choke_state();
+                    // Panic also drops the seq drum route memory: a stale bit
+                    // would misroute LATER synth note-offs of that channel
+                    // into drum_note_off (the same hang class as #14).
+                    self.seq_drum_active = 0;
                     if let Some(off_note) = self.arpeggiator.flush_current_note() {
                         // Same transposed routing as flush_arp_note_off.
                         self.dispatch_arp_note_off(off_note);
@@ -2010,6 +2049,7 @@ impl SynthEngine {
                     part.drain_notes(&mut self.sampler, i, false);
                 }
                 self.seq_route = [0u8; 16];
+                self.seq_drum_active = 0;
                 // The Box moves into the player; what it displaced comes back
                 // out and goes to the GUI thread for freeing.
                 let (old_data, old_tracks) = self.midi_player.load(data);
@@ -2040,6 +2080,10 @@ impl SynthEngine {
                     for (i, part) in self.parts.iter_mut().enumerate() {
                         part.drain_notes(&mut self.sampler, i, false);
                     }
+                    // Stop also drops the seq drum route memory (see panic
+                    // CC120/123 above): stale bits would misroute later
+                    // synth note-offs into drum_note_off.
+                    self.seq_drum_active = 0;
                 }
             }
             ControlEvent::MidiSeqSetBpm { bpm } => {
@@ -2160,142 +2204,10 @@ impl SynthEngine {
         let beats_per_bar = self.drum_engine.sequencer.patterns[cur_pat].beats_per_bar;
         self.looper.sync_clock(seq_bpm, beats_per_bar);
 
-        // Quantized master recording: pattern boundary = sequencer wrapped to
-        // step 0 (edge-detected). Arm -> start capture (петля = 1 цикл
-        // паттерна — размеры лупера и секвенсора совпадают); каждая граница
-        // считает целый цикл, второй Rec закрывает на СЛЕДУЮЩЕЙ границе —
-        // петля = РОВНО N целых циклов.
+        // Quantized master recording (машина вынесена в looper_capture.rs):
+        // edge-detect границы такта -> arm/close/overdub/cycle/fallback.
         let step = self.drum_engine.sequencer.current_step;
-        let prev = self.looper_prev_step;
-        self.looper_prev_step = step;
-        let playing = self.drum_engine.sequencer.playing;
-        let boundary = playing && step == 0 && prev != 0;
-        let quantized_looping = self.looper_capture_quantized
-            && matches!(
-                self.looper.state,
-                crate::synth::looper::LooperState::Recording
-                    | crate::synth::looper::LooperState::Overdubbing
-                    | crate::synth::looper::LooperState::Playing
-            );
-        // #32 Phase 5: pattern switch at a boundary (quantized GUI queue or
-        // immediate console switch) resizes the looper cycle to the new
-        // pattern length — while capturing, or while a 1-cycle-of-old-pattern
-        // loop plays. Free (non-quantized) loops keep their length. Drift
-        // correction below keeps its own guard and needs no change here.
-        let cur_pat = self.drum_engine.sequencer.current_pattern;
-        let pat_switched = cur_pat != self.looper_prev_pattern;
-        if pat_switched { self.looper_prev_pattern = cur_pat; }
-        if boundary && pat_switched {
-            let one_cycle_of_old = self.looper_cycle_ticks > 0
-                && self.looper.loop_len_ticks() == self.looper_cycle_ticks;
-            if quantized_looping || one_cycle_of_old {
-                let pattern_len =
-                    self.drum_engine.sequencer.patterns[cur_pat as usize].length.max(1);
-                let bpm = self.drum_engine.sequencer.bpm.max(1.0);
-                let samples_per_step =
-                    (self.sample_rate as f64 * 60.0) / (bpm as f64 * 4.0);
-                let new_cycle = (pattern_len as f64 * samples_per_step) as u32;
-                self.looper_cycle_ticks = new_cycle;
-                self.keep_capture_capacity();
-                if self.looper_rec_cycles > 0 {
-                    self.looper.set_loop_len_ticks(
-                        self.looper_rec_cycles.saturating_mul(new_cycle));
-                } else {
-                    self.looper.set_loop_len_ticks(new_cycle);
-                }
-            }
-        }
-        if self.looper_arm_pending
-            || self.looper_finish_pending
-            || quantized_looping
-        {
-            let lstate = self.looper.state;
-            // Квантованный захват может УЖЕ самообернуться в Overdubbing
-            // (looper.tick() переключает Recording->Overdubbing по своей длине
-            // петли на несколько сэмплов РАНЬШЕ, чем детект границы такта) —
-            // закрывать надо и его.
-            let capturing = lstate == crate::synth::looper::LooperState::Recording
-                || (lstate == crate::synth::looper::LooperState::Overdubbing
-                    && self.looper_capture_quantized
-                    && !self.looper_overdub_active);
-            if boundary && self.looper_overdub_pending && lstate == crate::synth::looper::LooperState::Playing {
-                // Слой: старт поверх петли на границе (длина петли не меняется)
-                self.looper_overdub_pending = false;
-                self.looper_overdub_active = true;
-                self.looper.toggle_record(); // Playing -> Overdubbing
-            } else if boundary
-                && lstate == crate::synth::looper::LooperState::Overdubbing
-                && self.looper_overdub_active
-            {
-                if self.looper_finish_pending {
-                    self.looper_finish_pending = false;
-                    self.looper_overdub_active = false;
-                    self.looper.toggle_record(); // Overdubbing -> Playing
-                }
-            } else if boundary && self.looper_arm_pending {
-                self.looper_arm_pending = false;
-                self.looper.toggle_record(); // Idle -> Recording (length = bars * bar)
-                // Boss RC-семантика: петля = Bars × цикл паттерна; авто-закрытие
-                // после Bars циклов; тики записи НЕПРЕРЫВНЫ (wrap только на
-                // конце всей петли) — релокация не нужна.
-                let pat = self.drum_engine.sequencer.current_pattern as usize;
-                let pattern_len = self.drum_engine.sequencer.patterns[pat].length.max(1);
-                let bpm = self.drum_engine.sequencer.bpm.max(1.0);
-                let samples_per_step = (self.sample_rate as f64 * 60.0) / (bpm as f64 * 4.0);
-                let cycle = (pattern_len as f64 * samples_per_step) as u32;
-                // Безостановочный захват: лупер с запасом (64 цикла максимум) —
-                // playback_tick НЕ оборачивается, тики событий глобальные.
-                // Реальная длина = looper_rec_cycles циклов; Rec закрывает.
-                self.looper.set_loop_len_ticks(cycle.saturating_mul(64));
-                // GUI-позиция = прогресс текущего цикла (см. set_display_cycle_ticks)
-                self.looper.set_display_cycle_ticks(Some(cycle));
-                self.looper_cycle_ticks = cycle;
-                self.looper_rec_cycles = 1;
-                self.set_master_rec_state(2, 1); // capturing, cycle 1
-            } else if boundary && capturing {
-                // Закрытие — ТОЛЬКО по Rec (finish_pending). Безостановочный режим.
-                if self.looper_finish_pending {
-                    self.looper_finish_pending = false;
-                    let kept = self.looper_rec_cycles.saturating_mul(self.looper_cycle_ticks);
-                    self.looper.trim_after(kept);
-                    self.looper.set_loop_len_ticks(kept);
-                    self.looper.set_display_cycle_ticks(None);
-                    self.looper_rec_cycles = 0;
-                    // REC/CLOSING-атом надо гасить ЗДЕСЬ: единственные сбросы
-                    // были в master_stop/disarm — GUI висел в «REC n тактов»/
-                    // «CLOSING» с мёртвыми +1/−1 (audit rhythm #1).
-                    self.set_master_rec_state(0, 0);
-                    self.drum_engine.set_recording(false); // сетка тоже разармирована
-                    self.looper.toggle_record(); // Recording/Overdubbing -> Playing
-                } else {
-                    // Новый цикл начался: логическая длина +1, ёмкость с запасом
-                    self.looper_rec_cycles += 1;
-                    self.set_master_rec_state(2,
-                        self.looper_rec_cycles.min(255) as u8);
-                    self.keep_capture_capacity();
-                }
-            } else if boundary
-                && lstate == crate::synth::looper::LooperState::Playing
-                && self.looper.loop_len_ticks() == self.looper_cycle_ticks
-            {
-                // Drift correction (Mobius-style): только для петли = 1 цикл —
-                // каждый круг выравнивает петлю в ноль. Для N>1-цикловых петель
-                // seek убивал бы вторую половину (длина != cycle) — не трогаем.
-                self.looper.seek_start();
-            } else if !playing && capturing {
-                // fallback: часы умерли посреди записи — закрыть сейчас
-                // (нечётный кусок; длину петли не перекраиваем)
-                self.looper_finish_pending = false;
-                self.looper.set_display_cycle_ticks(None);
-                self.looper_rec_cycles = 0;
-                // REC/CLOSING-атом надо гасить ЗДЕСЬ: единственные сбросы
-                // были в master_stop/disarm — GUI висел в «REC n тактов»/
-                // «CLOSING» с мёртвыми +1/−1 (audit rhythm #1).
-                self.set_master_rec_state(0, 0);
-                self.drum_engine.set_recording(false);
-                self.looper.toggle_record();
-            }
-        }
+        self.looper_capture_tick(step);
 
         // Pre-compute modulation state for each part (control rate). Engine-level
         // входы собраны один раз ДО цикла (S4-synth 2); слоты выключенных частей
@@ -2376,6 +2288,7 @@ impl SynthEngine {
                     midi_player::SeqEventData::NoteOn { note, velocity } => match instr {
                         midi_player::TrackInstrument::Drums => {
                             self.seq_route[ch as usize] = 2;
+                            self.seq_drum_active |= 1 << ch as usize;
                             let sf2 = self.drum_engine.sf2_mode;
                             if sf2 {
                                 let choke = self.drum_engine.sf2_choke_take(note);
@@ -2400,22 +2313,35 @@ impl SynthEngine {
                             self.sampler.seq_note_on(ch, note, velocity);
                         }
                     },
-                    midi_player::SeqEventData::NoteOff { note } => match self.seq_route[ch as usize] {
-                        0 => {
-                            if self.parts.first().map(|p| p.note_mode != NOTE_MODE_POLY).unwrap_or(false) {
-                                if !self.parts.is_empty() { self.route_note_off(0, note); }
-                            } else if let Some(part) = self.parts.get_mut(0) {
-                                part.note_off(note);
+                    midi_player::SeqEventData::NoteOff { note } => {
+                        let ci = ch as usize;
+                        // Drums own this off when the note-on routed there
+                        // (route-2) or a seq drum note is still active on the
+                        // channel — the bit survives an intermediate non-drum
+                        // note-on that re-routed seq_route (audit rhythm #14).
+                        // sf2_mode then decides WHICH drum_note_off fires.
+                        let drum_owned = self.seq_drum_active & (1 << ci) != 0
+                            || self.seq_route[ci] == 2;
+                        if drum_owned {
+                            // First off clears the bit; a second overlapping
+                            // off still reaches drums via seq_route==2 above.
+                            self.seq_drum_active &= !(1 << ci);
+                            let sf2 = self.drum_engine.sf2_mode;
+                            if sf2 { self.sampler.drum_note_off(note); }
+                        } else {
+                            match self.seq_route[ci] {
+                                0 => {
+                                    if self.parts.first().map(|p| p.note_mode != NOTE_MODE_POLY).unwrap_or(false) {
+                                        if !self.parts.is_empty() { self.route_note_off(0, note); }
+                                    } else if let Some(part) = self.parts.get_mut(0) {
+                                        part.note_off(note);
+                                    }
+                                }
+                                1 => self.sampler.seq_note_off(ch, note),
+                                _ => {},
                             }
                         }
-                        1 => self.sampler.seq_note_off(ch, note),
-                        _ => {
-                            if let midi_player::TrackInstrument::Drums = instr {
-                                let sf2 = self.drum_engine.sf2_mode;
-                                if sf2 { self.sampler.drum_note_off(note); }
-                            }
-                        },
-                    },
+                    }
                     midi_player::SeqEventData::ProgramChange { program } => {
                         // Follow file program changes when in SF2 mode
                         if let midi_player::TrackInstrument::Sf2 { .. } = instr {

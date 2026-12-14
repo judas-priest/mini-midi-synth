@@ -632,16 +632,26 @@ fn root_only_rekeys_to_new_lowest() {
 }
 
 #[test]
-fn root_only_release_of_root_rekeys_next_lowest() {
+fn root_only_release_of_root_latches_root_until_full_release() {
+    // Latch semantics (user decision 2026-11-08): releasing the ROOT first
+    // does NOT re-key to the next-lowest key — the original root keeps
+    // sounding until every key is up.
     let mut e = bass_engine();
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 64, velocity: 100 });
     for _ in 0..100 { e.tick(); }
     e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 });
     for _ in 0..100 { e.tick(); }
-    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 64),
-        "next-lowest key did not re-key after root release");
-    assert_eq!(e.parts[0].root_active, Some(64));
+    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 60),
+        "latched root did not survive its own key-up while 64 is held");
+    assert_eq!(e.parts[0].root_active, Some(60), "partial release must not re-key to 64");
+    assert_eq!(sounding(&e.parts[0]), 1, "latch release must not pile up the re-keyed voice");
+    // Full release: the latched root is released, latch resets.
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 64 });
+    for _ in 0..100 { e.tick(); }
+    assert!(e.parts[0].voices.iter().all(|v| !v.active || v.is_releasing()),
+        "full release must silence the latched root");
+    assert_eq!(e.parts[0].root_active, None, "full release must clear the latch");
 }
 
 #[test]
@@ -676,33 +686,45 @@ fn root_only_out_of_range_key_does_not_join_held_mask() {
 // ── Root mode (chord-root detection, note_mode = 2) ────────────
 
 #[test]
-fn root_mode_follows_chord_root_and_rekeys_back() {
+fn root_mode_follows_chord_root_and_latches_on_release() {
     // TC1: C(48)+E(52) = {0,4} — некордово, фолбэк на нижнюю → звучит C.
-    // +A(45): {9,0,4} = Am → корень A, прежний C отпускается (re-key).
-    // Снять A → остался C → рё-key на C.
+    // Октава от сплита (юзер-решение 2026-11-09): дефолтный диапазон
+    // 0..127 → корень = pc в нижней октаве, C → 0. +A(45): {9,0,4} = Am →
+    // корень A → 9, прежний C(0) отпускается (re-key по НАЖАТИЮ —
+    // дозревание сохранено). Снять A (корень) → LATCH: A звучит дальше,
+    // ре-кей назад запрещён (юзер-решение 2026-11-08).
     let mut e = root_engine();
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 48, velocity: 100 });
     for _ in 0..100 { e.tick(); }
-    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 48),
-        "C did not sound");
+    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 0),
+        "C did not sound (normalized to pc in bottom octave)");
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 52, velocity: 100 });
     for _ in 0..100 { e.tick(); }
     assert_eq!(sounding(&e.parts[0]), 1, "E was not suppressed in C+E");
-    assert_eq!(e.parts[0].root_active, Some(48));
+    assert_eq!(e.parts[0].root_active, Some(0));
 
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 45, velocity: 100 }); // Am
     for _ in 0..100 { e.tick(); }
-    assert_eq!(e.parts[0].root_active, Some(45), "chord root A was not detected");
-    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 45),
-        "root A did not sound");
-    assert!(e.parts[0].voices.iter().any(|v| v.active && v.is_releasing() && v.src_note == 48),
+    assert_eq!(e.parts[0].root_active, Some(9), "chord root A was not detected");
+    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 9),
+        "root A did not sound (normalized to 9)");
+    assert!(e.parts[0].voices.iter().any(|v| v.active && v.is_releasing() && v.src_note == 0),
         "old root C was not released on re-key");
 
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 45 });
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 45 }); // E still held → latch
     for _ in 0..100 { e.tick(); }
-    assert_eq!(e.parts[0].root_active, Some(48), "did not re-key back to C");
-    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 48),
-        "C did not re-sound after A release");
+    assert_eq!(e.parts[0].root_active, Some(9), "root release latched away the root");
+    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 9),
+        "latched root A did not keep sounding after its key-up");
+    assert_eq!(sounding(&e.parts[0]), 1, "latch release must not re-key back to C");
+
+    // Full release: the latched root goes off, latch resets.
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 52 });
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 48 });
+    for _ in 0..100 { e.tick(); }
+    assert!(e.parts[0].voices.iter().all(|v| !v.active || v.is_releasing()),
+        "full release must silence the latched root");
+    assert_eq!(e.parts[0].root_active, None, "full release must clear the latch");
 }
 
 #[test]
@@ -727,13 +749,14 @@ fn root_mode_low_octave_no_wrap_no_panic() {
 
 #[test]
 fn root_mode_high_note_does_not_raise_root() {
-    // TC1c: верхняя нота не поднимает корень (якорь min_held).
+    // TC1c: верхняя нота не поднимает корень (якорь min_held). Октава от
+    // сплита: A → pc 9 в нижней октаве (дефолтный диапазон 0..127).
     let mut e = root_engine();
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 45, velocity: 100 });
     for _ in 0..100 { e.tick(); }
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 72, velocity: 100 });
     for _ in 0..100 { e.tick(); }
-    assert_eq!(e.parts[0].root_active, Some(45), "high note raised the root");
+    assert_eq!(e.parts[0].root_active, Some(9), "high note raised the root");
     assert_eq!(sounding(&e.parts[0]), 1, "high note was not suppressed");
 }
 
@@ -744,17 +767,18 @@ fn root_mode_nonchord_set_falls_back_to_bass() {
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 64, velocity: 100 });
     for _ in 0..100 { e.tick(); }
-    assert_eq!(e.parts[0].root_active, Some(60), "fallback did not anchor on the lowest");
+    assert_eq!(e.parts[0].root_active, Some(0), "fallback did not anchor on the lowest (normalized pc of C in bottom octave)");
     assert_eq!(sounding(&e.parts[0]), 1, "more than one voice in fallback");
-    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 60),
+    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 0),
         "lowest note did not sound in fallback");
 }
 
 #[test]
-fn root_mode_rekeys_on_chord_member_release_even_under_synthesized_root() {
+fn root_mode_member_release_latches_synthesized_root() {
     // Корень может не совпадать ни с одной зажатой клавишей (Root-режим,
-    // синтезированный таргет): снятие члена аккорда обязано пересчитать корень.
-    // held {1,4,9} → A, target 0; снять 1 → {4,9} некордово → фолбэк 4.
+    // синтезированный таргет). Latch-семантика (юзер-решение 2026-11-08):
+    // снятие члена аккорда НЕ пересчитывает корень — held {1,4,9} → A,
+    // target 0; снять 1 → синтезированный 0 живёт, пока {4,9} зажаты.
     let mut e = root_engine();
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 1, velocity: 100 });
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 9, velocity: 100 });
@@ -763,10 +787,300 @@ fn root_mode_rekeys_on_chord_member_release_even_under_synthesized_root() {
     assert_eq!(e.parts[0].root_active, Some(0));
     e.handle_event(MidiEvent::NoteOff { channel: 0, note: 1 });
     for _ in 0..100 { e.tick(); }
-    assert_eq!(e.parts[0].root_active, Some(4), "stale synthesized root after member release");
-    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 4),
-        "re-keyed root 4 did not sound");
-    assert_eq!(sounding(&e.parts[0]), 1, "old synthesized root piled up with the new one");
+    assert_eq!(e.parts[0].root_active, Some(0),
+        "member release must not re-key the synthesized root (latch)");
+    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 0),
+        "synthesized root 0 did not survive the member release");
+    assert_eq!(sounding(&e.parts[0]), 1,
+        "member release must not sound the re-keyed fallback root");
+    // Full release: synthesized root released even though no key matches it.
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 9 });
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 4 });
+    for _ in 0..100 { e.tick(); }
+    assert!(e.parts[0].voices.iter().all(|v| !v.active || v.is_releasing()),
+        "full release must silence the synthesized root");
+    assert_eq!(e.parts[0].root_active, None, "full release must clear the latch");
+}
+
+// ── Bass/Root latch (user decision 2026-11-08) ─────────────────
+// Releasing part of a chord NEVER re-keys the sounding root — it sounds
+// until every key is up (arranger-bass canon). root_off → RootOff
+// tri-state; root_active/root_held stay the observable tracking state.
+
+fn latch_part(mode: u8) -> Part {
+    let mut p = Part::new(48_000.0);
+    p.note_mode = mode;
+    p
+}
+
+#[test]
+fn bass_latch_survives_partial_release() {
+    // TC1: C-E-G (60/64/67) → C sounds; E off → latch; ROOT off first →
+    // latch keeps C; last key off → silence + latch reset.
+    let mut p = latch_part(NOTE_MODE_BASS);
+    assert!(matches!(p.root_on(60), RootDecision::Sound { release: None, note: 60 }),
+        "root C must sound");
+    assert!(matches!(p.root_on(64), RootDecision::Suppress), "chord member 64 must be suppressed");
+    assert!(matches!(p.root_on(67), RootDecision::Suppress), "chord member 67 must be suppressed");
+    // Non-root member release: off swallowed, latch unchanged.
+    assert!(matches!(p.root_off(64), RootOff::Latch), "member off must be latched, not re-keyed");
+    assert_eq!(p.root_active, Some(60), "member release lost the latch");
+    // Root released first (user scenario): latch keeps C — no re-key to G.
+    assert!(matches!(p.root_off(60), RootOff::Latch), "root off with held members must not re-key (latch)");
+    assert_eq!(p.root_active, Some(60), "latch must keep the original root until full release");
+    // Full release: off the last root voice + latch reset.
+    assert!(matches!(p.root_off(67), RootOff::Release { note: 60 }),
+        "full release must return the latched root for its note-off");
+    assert_eq!(p.root_active, None, "latch must reset on full release");
+}
+
+#[test]
+fn root_mode_latch_and_redetect() {
+    // TC2: C-E-G → root C (нормализация: pc 0 в нижней октаве диапазона
+    // 0..127); C released first → latch keeps C; full release → reset;
+    // new chord E-G-B → re-detect E → 4 (root_on side, unchanged).
+    let mut p = latch_part(NOTE_MODE_ROOT);
+    assert!(matches!(p.root_on(60), RootDecision::Sound { release: None, note: 0 }),
+        "C must sound (normalized to pc in bottom octave)");
+    assert!(matches!(p.root_on(64), RootDecision::Suppress));
+    assert!(matches!(p.root_on(67), RootDecision::Suppress));
+    assert_eq!(p.root_active, Some(0), "C-E-G must detect root C");
+    // Root released first: latch keeps C (no re-detect of {64,67} → 64).
+    assert!(matches!(p.root_off(60), RootOff::Latch), "root-mode off with held members must not re-key (latch)");
+    assert_eq!(p.root_active, Some(0), "root-mode latch lost on root release");
+    // Full release: latch resets with the root off payload.
+    assert!(matches!(p.root_off(64), RootOff::Latch));
+    assert!(matches!(p.root_off(67), RootOff::Release { note: 0 }),
+        "full release must return the latched root for its note-off");
+    assert_eq!(p.root_active, None, "full release must reset root tracking");
+    // Fresh chord re-detects: {4,7,11} = Em → root E → 4 sounds.
+    assert!(matches!(p.root_on(64), RootDecision::Sound { release: None, note: 4 }),
+        "fresh chord root E must sound after full release (normalized to 4)");
+    assert!(matches!(p.root_on(67), RootDecision::Suppress));
+    assert!(matches!(p.root_on(71), RootDecision::Suppress));
+    assert_eq!(p.root_active, Some(4), "E-G-B must re-detect root E");
+}
+
+#[test]
+fn async_growth_rekey_preserved() {
+    // TC3 regression lock: sequential chord ripening on the NOTE-ON side is
+    // kept verbatim (root_on is untouched by the latch change).
+    let mut p = latch_part(NOTE_MODE_BASS);
+    assert!(matches!(p.root_on(67), RootDecision::Sound { release: None, note: 67 }),
+        "G alone must sound");
+    assert!(matches!(p.root_on(60), RootDecision::Sound { release: Some(67), note: 60 }),
+        "lower C must re-key with the old G released");
+    assert!(matches!(p.root_on(64), RootDecision::Suppress),
+        "E must not move the target");
+    assert_eq!(p.root_active, Some(60));
+}
+
+#[test]
+fn async_growth_rekey_flushes_old_root_off() {
+    // TC3 strengthening (engine level): the ripening re-key's `release`
+    // payload must be a real flushed note-off — the old root G voice enters
+    // release while the new root C sounds (route_note_on release arm).
+    let mut e = bass_engine();
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 67, velocity: 100 });
+    for _ in 0..100 { e.tick(); }
+    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 67),
+        "G alone did not sound");
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    for _ in 0..100 { e.tick(); }
+    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 60),
+        "new root C did not sound after the ripening re-key");
+    assert!(e.parts[0].voices.iter().any(|v| v.active && v.is_releasing() && v.src_note == 67),
+        "old root G release was not flushed on the re-key");
+    assert_eq!(sounding(&e.parts[0]), 1, "old and new roots sounding at once");
+}
+
+#[test]
+fn mode_switch_resets_latch() {
+    // TC6: SetPartNoteMode mid-hold clears root_held + root_active (mod.rs
+    // handler, every change incl. re-click), so later offs pass through
+    // instead of feeding the gate a ghost chord. Only the TRACKING reset is
+    // asserted: silence is NOT guaranteed (a synthesized root keeps sounding
+    // until drain/pedal-up — pre-existing hang, out of scope).
+    let mut e = bass_engine();
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 64, velocity: 100 });
+    for _ in 0..100 { e.tick(); }
+    assert_eq!(e.parts[0].root_active, Some(60), "chord was not tracked before the switch");
+    let _ = e.handle_control(ControlEvent::SetPartNoteMode { part: 0, mode: NOTE_MODE_BASS });
+    assert_eq!(e.parts[0].root_active, None, "mode switch did not reset root_active");
+    assert!(!e.parts[0].root_held.iter().any(|&h| h), "mode switch did not reset root_held");
+    let next = e.parts[0].root_off(60); // ghost off after the reset
+    assert!(matches!(next, RootOff::Pass), "off after mode switch must pass through, not latch");
+    assert_eq!(e.parts[0].root_active, None, "ghost off resurrected root tracking");
+}
+
+#[test]
+fn bass_full_release_silence() {
+    // Review gap: the latch keeps the root through partial releases, but a
+    // FULL release must still silence the gated DSP part (no voice left
+    // active-and-sounding; release tails allowed).
+    let mut e = bass_engine();
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 64, velocity: 100 });
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 67, velocity: 100 });
+    for _ in 0..100 { e.tick(); }
+    assert_eq!(sounding(&e.parts[0]), 1, "chord members must stay suppressed");
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 });
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 64 });
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 67 });
+    for _ in 0..100 { e.tick(); }
+    assert!(
+        e.parts[0].voices.iter().all(|v| !v.active || v.is_releasing()),
+        "full release must silence the bass part"
+    );
+    assert_eq!(e.parts[0].root_active, None, "full release must clear the latch");
+}
+
+#[test]
+fn gated_mseg_releases_on_full_release() {
+    // Review I1 regression lock: gated off must still release per-part MSEGs
+    // once no active notes remain (part.rs note_off tail). GatedLoop shape:
+    // while gated it loops segment 0 forever (playing stays true); only
+    // mseg*_state.release() lets it run out — if the gated path ever skips
+    // the release, the MSEG drones forever after the chord is gone.
+    let mut e = bass_engine();
+    e.parts[0].params.mseg_enabled = 1.0;
+    let gated_mseg = mseg::Mseg {
+        segments: vec![
+            mseg::MsegSegment { duration: 0.02, v0: 0.0, v1: 1.0, curve_type: mseg::CurveType::Linear, cpv: 0.0 },
+            mseg::MsegSegment { duration: 0.02, v0: 1.0, v1: 0.0, curve_type: mseg::CurveType::Linear, cpv: 0.0 },
+        ],
+        loop_mode: mseg::LoopMode::GatedLoop,
+        loop_start: 0,
+        loop_end: 0,
+    };
+    e.parts[0].mseg1 = gated_mseg.clone();
+    e.parts[0].mseg2 = gated_mseg;
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 64, velocity: 100 });
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 67, velocity: 100 });
+    for _ in 0..150 { e.tick(); }
+    assert!(e.parts[0].mseg1_state.playing && e.parts[0].mseg2_state.playing,
+        "gated MSEG must keep looping while the chord holds");
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 });
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 64 });
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 67 });
+    // e.tick() advances the MSEG by one sample: the 2x0.02 s segments need
+    // 1920 samples to run out after the release — tick well past that.
+    for _ in 0..100 { e.tick(); }
+    for _ in 0..2500 { e.tick(); }
+    assert!(!e.parts[0].mseg1_state.playing,
+        "MSEG1 kept playing after full release (gated off missed the MSEG release)");
+    assert!(!e.parts[0].mseg2_state.playing,
+        "MSEG2 kept playing after full release (gated off missed the MSEG release)");
+}
+
+// ── Root octave from split range (user decision 2026-11-09) ────
+// NOTE_MODE_ROOT anchors the chord root's octave to the part range
+// (split bottom): the same chord at the top of the split sounds the
+// SAME bass note as at the bottom. Bass mode keeps following the
+// played octave (out of scope by decision).
+
+#[test]
+fn root_octave_normalized_to_split_bottom() {
+    let mut part = latch_part(crate::synth::events::NOTE_MODE_ROOT);
+    part.min_note = 48; part.max_note = 72;
+    // RootDecision НЕ derives PartialEq — ассерты через matches!
+    // (house style, как в latch-тестах)
+    // Аккорд у НИЗА сплита: 48 → Sound{None,48}; 52/55 → Suppress
+    // (detect_root даёт тот же нормализованный таргет 48)
+    assert!(matches!(part.root_on(48),
+        RootDecision::Sound { release: None, note: 48 }));
+    assert!(matches!(part.root_on(52), RootDecision::Suppress));
+    assert!(matches!(part.root_on(55), RootDecision::Suppress));
+    assert_eq!(part.root_active, Some(48));
+    for n in [48, 52, 55] { part.root_off(n); }
+    assert_eq!(part.root_active, None);
+    // ТОТ ЖЕ аккорд у ВЕРХА сплита: 60 → нормализация даёт 48 (было 60 —
+    // октава min_held); 64/67 → Suppress
+    assert!(matches!(part.root_on(60),
+        RootDecision::Sound { release: None, note: 48 })); // нормализация
+    assert!(matches!(part.root_on(64), RootDecision::Suppress));
+    assert!(matches!(part.root_on(67), RootDecision::Suppress));
+    assert_eq!(part.root_active, Some(48));
+    // TC2 (F-мажор): полный отпуск → F-A-C (53/57/60): 53 → Sound{None,53}
+    // (53 — pc F в нижней октаве диапазона; до реализации значение
+    // совпадает — фолбэк min_held), 57/60 → Suppress
+    for n in [60, 64, 67] { part.root_off(n); }
+    assert!(matches!(part.root_on(53),
+        RootDecision::Sound { release: None, note: 53 }));
+    assert!(matches!(part.root_on(57), RootDecision::Suppress));
+    assert!(matches!(part.root_on(60), RootDecision::Suppress));
+}
+
+#[test]
+fn root_octave_anchor_clamped_into_range_when_pc_below_lo() {
+    // TC3 lock: диапазон [50..=74], аккорд C-E-G (60/64/67): pc 0 → база
+    // (50/12)*12 = 48 < 50 → +12 → 60 — первая C-октава ВНУТРИ диапазона.
+    // Совпадает с до-нормализационным таргетом (октава min_held) — замок
+    // на то, что clamp не уводит таргет из диапазона.
+    let mut part = latch_part(crate::synth::events::NOTE_MODE_ROOT);
+    part.min_note = 50; part.max_note = 74;
+    assert!(matches!(part.root_on(60),
+        RootDecision::Sound { release: None, note: 60 }));
+    assert!(matches!(part.root_on(64), RootDecision::Suppress));
+    assert!(matches!(part.root_on(67), RootDecision::Suppress));
+    assert_eq!(part.root_active, Some(60));
+}
+
+#[test]
+fn bass_mode_follows_played_octave_no_normalization() {
+    // TC5 regression lock: BASS не нормализуется — юзер осознанно двигает
+    // октавы, on 60 в [48..=72] звучит 60 (не 48).
+    let mut part = latch_part(crate::synth::events::NOTE_MODE_BASS);
+    part.min_note = 48; part.max_note = 72;
+    assert!(matches!(part.root_on(60),
+        RootDecision::Sound { release: None, note: 60 }));
+    assert!(matches!(part.root_on(64), RootDecision::Suppress));
+    assert_eq!(part.root_active, Some(60));
+}
+
+#[test]
+fn root_octave_latch_full_release_normalized() {
+    // TC6: latch поверх нормализации — верхний аккорд C-E-G (60/64/67)
+    // звучит нормализованным 48; отпускания НЕ пере-детектят (latch #117),
+    // полный отпуск → Release{48} (off-сторона нормализации не требует).
+    let mut part = latch_part(crate::synth::events::NOTE_MODE_ROOT);
+    part.min_note = 48; part.max_note = 72;
+    assert!(matches!(part.root_on(60),
+        RootDecision::Sound { release: None, note: 48 })); // нормализация
+    assert!(matches!(part.root_on(64), RootDecision::Suppress));
+    assert!(matches!(part.root_on(67), RootDecision::Suppress));
+    assert_eq!(part.root_active, Some(48));
+    assert!(matches!(part.root_off(60), RootOff::Latch),
+        "root off with held members must not re-key (latch)");
+    assert_eq!(part.root_active, Some(48), "latch lost the normalized root");
+    assert!(matches!(part.root_off(64), RootOff::Latch));
+    assert!(matches!(part.root_off(67), RootOff::Release { note: 48 }),
+        "full release must return the normalized latched root");
+    assert_eq!(part.root_active, None, "full release must reset root tracking");
+}
+
+#[test]
+fn root_octave_narrow_split_edge() {
+    // TC4 (крайний кейс): узкий диапазон [60..=68] (ширина < 12): C-E-G
+    // (60/64/67) → база (60/12)*12 = 60, pc 0 → 60 ∈ диапазон → 60.
+    // Некордовый набор H-D (62/66) → фолбэк min_held 62, фолбэк ТОЖЕ
+    // нормализуется: pc 2 → 62 ∈ [60,68] → 62.
+    let mut part = latch_part(crate::synth::events::NOTE_MODE_ROOT);
+    part.min_note = 60; part.max_note = 68;
+    assert!(matches!(part.root_on(60),
+        RootDecision::Sound { release: None, note: 60 }));
+    assert!(matches!(part.root_on(64), RootDecision::Suppress));
+    assert!(matches!(part.root_on(67), RootDecision::Suppress));
+    assert_eq!(part.root_active, Some(60));
+    for n in [60, 64, 67] { part.root_off(n); }
+    assert_eq!(part.root_active, None);
+    assert!(matches!(part.root_on(62),
+        RootDecision::Sound { release: None, note: 62 }),
+        "non-chord fallback must be normalized into the narrow split");
+    assert!(matches!(part.root_on(66), RootDecision::Suppress));
+    assert_eq!(part.root_active, Some(62));
 }
 
 // ── Per-part sustain (Sus checkbox, TC1) ───────────────────────
@@ -810,35 +1124,47 @@ fn per_part_sustain_gate_holds_only_enabled_part() {
 }
 
 #[test]
-fn root_only_rekey_releases_old_root_even_under_pedal() {
-    // route_note_off DSP path: root key-up force-releases the old root voice
-    // (v.note_off(), sustained_notes cleared) even while the pedal holds it,
-    // then re-keys to the next-lowest held key.
+fn root_release_under_pedal_latches_until_full_release() {
+    // route_note_off DSP path, latch semantics (user decision 2026-11-08):
+    // root key-up while members are held = Latch — the pedal neither kills
+    // nor resurrects the root, it keeps sounding untouched (sustained flag
+    // untouched too). Only the FULL release force-releases the latched root
+    // and clears its sustained_notes flag even under the pedal (TC5).
     let mut e = bass_engine();
     e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 64, value: 127 }); // pedal down
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 64, velocity: 100 }); // suppressed
     for _ in 0..100 { e.tick(); }
     assert!(e.parts[0].voices.iter().any(|v| v.active), "root did not sound");
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // pedal still holding it
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // 64 still held → Latch
+    for _ in 0..100 { e.tick(); }
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && v.src_note == 60 && !v.is_releasing()),
+        "latch lost the root voice on its key-up under the pedal"
+    );
+    assert_eq!(e.parts[0].root_active, Some(60), "partial release must not re-key to 64");
+    // The flag is only set when a note-off arrives under the pedal — latch
+    // suppresses that note-off, so the flag stays untouched (false): nothing
+    // for the pedal to resurrect, the voice simply keeps sounding.
+    assert!(!e.parts[0].sustained_notes[60],
+        "latch must not route the suppressed off through the pedal path");
+    // Full release: the latched root is force-released even under the pedal,
+    // its sustained_notes flag is cleared (no resurrection on pedal-up).
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 64 });
     for _ in 0..100 { e.tick(); }
     assert!(
         !e.parts[0].voices.iter().any(|v| v.active && v.src_note == 60 && !v.is_releasing()),
-        "old root voice is still sustain-held after its key-up under pedal"
+        "full release left the latched root sustain-held after its key-up under pedal"
     );
-    assert!(!e.parts[0].sustained_notes[60], "old root left in sustained_notes");
-    assert_eq!(e.parts[0].root_active, Some(64), "did not re-key to note 64");
-    assert!(
-        e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing() && v.note == 64),
-        "re-keyed voice for note 64 did not sound"
-    );
+    assert!(!e.parts[0].sustained_notes[60], "latched root left in sustained_notes");
+    assert_eq!(e.parts[0].root_active, None, "full release must clear the latch");
 }
 
 #[test]
 fn root_only_key_up_kills_pedal_held_bass() {
-    // Plain key release with no re-key target: the root voice is force-killed
-    // at key-up even under the pedal (bass-split semantics: key-up = note
-    // done, the pedal must not resurrect the bass).
+    // Release of the LAST held key = RootOff::Release: the root voice is
+    // force-killed at key-up even under the pedal (bass-split semantics:
+    // full release = note done, the pedal must not resurrect the bass).
     let mut e = bass_engine();
     e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 64, value: 127 }); // pedal down
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
@@ -1115,6 +1441,34 @@ fn default_poly_steals_the_oldest_sustained_voice() {
     assert!(!p.voices.iter().any(|v| v.src_note == 36), "oldest voice (36) must be stolen");
     let recent = p.voices.iter().find(|v| v.src_note == 43).expect("newest voice 43 must survive");
     assert!(recent.active && recent.note == 43);
+}
+
+// ── Scene LFO Envelope autostart (audit QW3-review) ───────────────
+
+#[test]
+fn scene_lfo_envelope_autostarts_from_idle() {
+    // Сборка inputs — по ЕДИНСТВЕННОМУ production-сайту mod.rs:2303-2313
+    // (в tests.rs соседей с EngineModInputs нет).
+    let inputs = EngineModInputs {
+        mod_wheel: 0.0,
+        aftertouch_smooth: 0.0,
+        cc_values: [0.0; 4],
+        pitch_bend_semitones: 0.0,
+        pitch_bend_norm: 0.0,
+        seq_bpm: 120.0,
+        block_len: 128,
+        sample_rate: 48_000.0,
+        vibrato_val: 0.0,
+    };
+    // Позитив: wf=5 (Envelope) — один update_mods-блок выводит из idle.
+    let mut part = Part::new(48_000.0);
+    part.params.slfo1_waveform = 5.0;
+    part.update_mods(&inputs, 0);
+    assert!(!part.scene_lfos[0].env_idle(), "autostart failed");
+    // Негатив: волна по умолчанию (не Envelope) остаётся idle.
+    let mut part2 = Part::new(48_000.0);
+    part2.update_mods(&inputs, 0);
+    assert!(part2.scene_lfos[0].env_idle(), "non-envelope started");
 }
 
 // ── SF2 no-op mode switch (seamless perf switch) ───────────────
@@ -1877,12 +2231,13 @@ fn tc_xorshift32_canon_sequence() {
 // ks_brightness/ks_feedback используются ДВУМЯ движками с РАЗНЫми
 // диапазонами: KarplusStrong (Brightness 0.05..1.0 / Feedback 0.9..0.9999)
 // и PianoModel (Brightness (Strike) 0.0..1.0 / Sustain 0.0..1.0).
-// Это НЕ дрейф — пин фиксирует осознанные значения (GUI params.rs).
+// Это НЕ дрейф — пин фиксирует осознанные значения (GUI params_osc.rs).
 
 #[test]
 fn tc_ks_ranges_intentionally_diverged() {
-    // Маркеры источников (grep params.rs): обе пары присутствуют и различны.
-    let src = include_str!("../gui/params.rs");
+    // Маркеры источников (grep params_osc.rs): обе пары присутствуют и различны.
+    // (путь обновлён при params-split — осцилляторные секции переехали из params.rs)
+    let src = include_str!("../gui/params_osc.rs");
     let ks = "self.param_slider(ui, \"ks_brightness\", \"Brightness\", 0.05, 1.0, false)";
     let ks_fb = "self.param_slider(ui, \"ks_feedback\", \"Feedback\", 0.9, 0.9999, false)";
     let pm = "self.param_slider(ui, \"ks_brightness\", \"Brightness (Strike)\", 0.0, 1.0, false)";

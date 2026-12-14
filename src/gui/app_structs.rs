@@ -66,6 +66,17 @@ pub struct PitchSeqUi {
 
 /// SF2 sampler.
 pub struct Sf2Ui {
+    /// One-shot SF2 parse worker (techdebt GUI I/O): receiver of the in-flight
+    /// load. None = idle. Polled unconditionally in update() — the settings
+    /// panel may be closed while a load runs.
+    pub sf2_worker_rx: Option<sf2::Sf2WorkerRx>,
+    /// True while an SF2 parse is on a worker thread: shared keys/drums guard
+    /// (a second spawn would overwrite the receiver and lose the result).
+    pub sf2_loading: bool,
+    /// Startup only: drums SF2 index queued behind the in-flight keys load
+    /// (the shared guard would silently drop a direct second call); drained
+    /// by the SF2 worker poll after the keys result applies.
+    pub sf2_pending_drums: Option<usize>,
     /// SF2 release-time scale (1.0 = file defaults)
     pub sf2_release_scale: f32,
     pub sf2_file_list: Vec<(String, std::path::PathBuf)>,
@@ -132,6 +143,12 @@ pub struct PerfUi {
 /// MIDI file sequencer.
 pub struct MidiSeqUi {
     // MIDI file sequencer
+    /// One-shot MIDI parse worker (techdebt GUI I/O): fs::read + parse_midi
+    /// off the GUI thread. None = idle. Polled unconditionally in update().
+    pub midi_worker_rx: Option<midi_seq::MidiWorkerRx>,
+    /// True while a MIDI parse is on a worker thread: re-enter guard for
+    /// Load button / file pick.
+    pub midi_loading: bool,
     pub show_midi_seq: bool,
     pub midi_seq_path: String,
     pub midi_seq_tracks: Vec<midi_seq::MidiSeqTrackGui>,
@@ -216,6 +233,11 @@ pub struct DrumSeqUi {
     /// Instant of the last beat-1 transition (GUI flash)
     pub drum_beat_flash: Option<std::time::Instant>,
     pub pat_window: usize,    // first pattern idx visible on slots 1..=7
+    /// Pattern whose LED-window move waits for the engine's confirmed atom
+    /// (audit rhythm #20): a dropped DrumSeqPattern push would otherwise leave
+    /// the window pointing at a pattern that never became active. Set by the
+    /// optimistic console actions, fired+cleared by the atom resync below.
+    pub pending_window_pattern: Option<u8>,
     pub drum_undo_atom: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub drum_redo_atom: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub drum_clear_confirm: Option<std::time::Instant>,
