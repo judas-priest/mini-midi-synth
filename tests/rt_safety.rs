@@ -255,7 +255,7 @@ fn note_on_guarded_for_every_oscillator_family() {
         // 9.0 CommutedPiano — KNOWN RED, see commuted_piano_note_on_allocates
         // 10.0 BandedWG     — KNOWN RED, see banded_wg_note_on_allocates
         (11.0, "AdditivePiano"), (12.0, "DrumSynth"),
-        // 13.0 BassGuitar   — KNOWN RED, see bass_guitar_note_on_allocates
+        (13.0, "BassGuitar"),
         // 14.0 BowedString  — KNOWN RED, see bowed_string_note_on_allocates
         (15.0, "Brass"),
         (16.0, "PhaseDistortion"), (17.0, "Wavefolder"), (18.0, "ModalResonator"),
@@ -309,12 +309,6 @@ fn commuted_piano_note_on_allocates() {
 #[ignore = "KNOWN RED (2026-10-30): BandedWG note-on clobbers pool slots a..d (oscillator.rs:468/494-499, init_banded_wg:905) — up to 4x 28000 B freed inside the guard. TODO(S1): fix pool semantics, then un-ignore and re-add (10.0) to FAMILIES."]
 fn banded_wg_note_on_allocates() {
     red_family_cycle(10.0);
-}
-
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): BassGuitar note-on clobbers pool slots a+b (oscillator.rs:468/501-503, init_bass_guitar:1439). TODO(S1): fix pool semantics, then un-ignore and re-add (13.0) to FAMILIES."]
-fn bass_guitar_note_on_allocates() {
-    red_family_cycle(13.0);
 }
 
 #[test]
