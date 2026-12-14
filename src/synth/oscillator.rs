@@ -458,7 +458,12 @@ impl Oscillator {
             twist_lpg_decay: 0.5,
             twist_lpg_colour: 0.5,
             twist_aux_mix: 0.0,
-            twist_voice: None,
+            // Eager Twist voice: plaits Voice is Box-allocated HERE (non-RT
+            // thread) so a Twist note-on never allocates. Deliberate cost: one
+            // Voice per oscillator (every voice/part) instead of one lazy
+            // Voice per Twist patch — the lazy variant allocated inside the
+            // first guarded note-on (rt_safety pin 29.0).
+            twist_voice: Some(TwistVoice::new(48000.0)),
         }
     }
 
@@ -2865,8 +2870,11 @@ impl Oscillator {
         self.twist_lpg_colour= lpg_colour;
         self.twist_aux_mix   = aux_mix;
 
-        // Create voice if not yet initialised (lazy, at 48kHz per Plaits spec)
+        // Defensive only: new() already allocated the voice, and reclaim/reset
+        // never touch twist_voice — this branch must not happen on a live
+        // oscillator. Kept so a None can never nullify the Twist tick path.
         if self.twist_voice.is_none() {
+            debug_assert!(false, "Twist voice was None at note-on — created lazily on RT");
             self.twist_voice = Some(TwistVoice::new(48000.0));
         }
 

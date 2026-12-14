@@ -263,8 +263,7 @@ fn note_on_guarded_for_every_oscillator_family() {
         (22.0, "Accordion"),
         // 23.0 Saxophone    — KNOWN RED, see saxophone_note_on_allocates
         (24.0, "ElectricPiano"), (25.0, "Alias"), (26.0, "Window"),
-        (28.0, "Fm3"),
-        // 29.0 Twist        — KNOWN RED, see twist_note_on_allocates
+        (28.0, "Fm3"), (29.0, "Twist"),
     ];
     for (osc, _name) in FAMILIES {
         let patch = init_patch_with(&[("osc_type", *osc)]);
@@ -340,12 +339,6 @@ fn brass_note_on_allocates() {
 #[ignore = "KNOWN RED (2026-10-30): Saxophone note-on clobbers pool slot a (oscillator.rs:468/511-513, init_saxophone:2412). TODO(S1): fix pool semantics, then un-ignore and re-add (23.0) to FAMILIES."]
 fn saxophone_note_on_allocates() {
     red_family_cycle(23.0);
-}
-
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): Twist (Plaits) note-on rebuilds the voice — TwistVoice::new Box-allocates a fresh mi_plaits_dsp Voice per note (oscillator.rs:2752, struct at :64). TODO(S1): keep the Voice allocated and only re-init, then un-ignore and re-add (29.0) to FAMILIES."]
-fn twist_note_on_allocates() {
-    red_family_cycle(29.0);
 }
 
 /// Drum undo/redo round-trip (TC-DRUM, plan 2026-11-08-rt-allocations Task 1):
