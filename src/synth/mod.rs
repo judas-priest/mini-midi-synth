@@ -276,13 +276,6 @@ pub struct SynthEngine {
     /// default), false = only the active part (LooperSetSource; live
     /// transport state, not persisted).
     looper_source_mix: bool,
-    /// Sustain capture (user decision 2026-11-08): note-offs received while
-    /// the pedal is down during capture are parked here until pedal-up, so
-    /// loop gates match the audible length. Fixed array — RT thread, no
-    /// allocs; overflow falls back to immediate recording (see the defer
-    /// branch in record_for_looper). Entry = (note, part).
-    looper_sustain_pending: [(u8, u8); 16],
-    looper_sustain_pending_len: usize,
     /// Sustain pedal state (CC64 from pedal/fader or GUI toggle), shared with GUI
     sustain: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Static pedal-up release duration (None = patch release)
@@ -378,8 +371,6 @@ impl SynthEngine {
             master_rec_cycle: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             active_part: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             looper_source_mix: true,
-            looper_sustain_pending: [(0, 0); 16],
-            looper_sustain_pending_len: 0,
             sustain: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sustain_release: None,
             scope_buf: std::sync::Arc::new(ScopeBuffer::new()),
@@ -468,13 +459,25 @@ impl SynthEngine {
     }
 
     /// Apply sustain pedal state (CC64 from pedal/fader, or GUI toggle).
-    /// On release, voices whose key is STILL HELD (`keys_down`) keep sounding —
-    /// their own key-off will release them. Voices held by the pedal only
-    /// (`sustained_notes`) and stale mono/latch entries are released/cleared;
-    /// stale flags from a patch switch while the pedal was down would otherwise
-    /// leave notes ringing forever.
+    /// DAW-canonical sustain recording (user decision 2026-12-04): the change
+    /// itself goes into the loop as a pedal event (`record_sustain`) while a
+    /// capture is running — note-offs are always recorded at key release, the
+    /// pedal is replayed instead of deferring offs. Recorded on state EDGES
+    /// only (a pedal resending CC64=0 while up must not spam the lane).
     fn set_sustain(&mut self, value: u8) {
         let on = value >= 64;
+        if on != self.sustain.load(std::sync::atomic::Ordering::Relaxed) {
+            self.looper.record_sustain(on);
+        }
+        self.apply_sustain(on);
+    }
+
+    /// Pushes a sustain-pedal state to the shared atom and every part.
+    /// Used by `set_sustain` (live input) and by the looper replay path
+    /// (replayed pedal events) — the latter must NOT go through set_sustain,
+    /// or replaying during Overdubbing would re-record the event into the
+    /// new layer (doubling it on every pass).
+    fn apply_sustain(&mut self, on: bool) {
         self.sustain.store(on, std::sync::atomic::Ordering::Relaxed);
         let sr = self.sustain_release;
         for (i, part) in self.parts.iter_mut().enumerate() {
@@ -485,13 +488,6 @@ impl SynthEngine {
             if !on {
                 part.release_pedal_held(sr);
             }
-        }
-        // Sustain capture: pedal-up flushes the deferred note-offs. The
-        // pedal atom was already stored false above, so this is where the
-        // deferred offs land (gate = audible length, user decision
-        // 2026-11-08).
-        if !on {
-            self.flush_looper_sustain_pending();
         }
     }
 
@@ -638,7 +634,7 @@ impl SynthEngine {
             // loop) — used to be a single event tagged with the active part.
             for i in 0..self.parts.len() {
                 if !self.parts[i].enabled { continue; }
-                self.record_for_looper(off, 0, i as u8, false);
+                self.record_for_looper(off, 0, i as u8);
             }
         }
     }
@@ -665,94 +661,17 @@ impl SynthEngine {
     /// with its own part id; in Part source only the active part is
     /// recorded. RT-safe: one atomic load + branch.
     ///
-    /// Sustain capture: pedal down → note-off is DEFERRED to pedal-up
-    /// (gate = audible length; user decision 2026-11-08). `defer_ok` is
-    /// true only for user MIDI offs — ARP-offs are rhythmic and are never
-    /// deferred. Flush paths pass false to force-write past the defer
-    /// branch (the pedal may still be down at a capture exit).
+    /// Sustain (user decision 2026-12-04): no defer — note-offs are always
+    /// recorded AT KEY RELEASE; the pedal itself is captured as loop events
+    /// (see set_sustain / looper::record_sustain) and replayed.
     #[inline]
-    fn record_for_looper(&mut self, note: u8, velocity: u8, part: u8, defer_ok: bool) {
+    fn record_for_looper(&mut self, note: u8, velocity: u8, part: u8) {
         if !self.looper_source_mix
             && part != self.active_part.load(std::sync::atomic::Ordering::Relaxed)
         {
             return;
         }
-        if velocity == 0 && defer_ok
-            && self.sustain.load(std::sync::atomic::Ordering::Relaxed)
-            && (part as usize) < self.parts.len()
-            && self.looper.note_holder(note as usize) == part
-            && self.parts[part as usize].sustain_enabled
-            && self.looper.is_capturing()
-        {
-            // Eligibility is HOLDER-based (final review of b510437/a11582f):
-            // active_notes holds the last part whose note-on was actually
-            // recorded — it already passed the full sounding path (enabled,
-            // not muted, in range, velocity window), so part-config gates
-            // here mis-claim the entry on layered/split setups (a
-            // config-eligible but NOT sounding part overwrote the holder ->
-            // flush dropped the off -> hanging note). The sustain_enabled
-            // gate stays: a holder without sustain audibly ends the note at
-            // key-release (part.rs), so its off must NOT be deferred to
-            // pedal-up (TC10). One pending entry per NOTE: restrikes under
-            // the pedal overwrite the same slot — the flush writes exactly
-            // one off (looper guard would drop duplicates anyway).
-            let pend = &mut self.looper_sustain_pending[..self.looper_sustain_pending_len];
-            if let Some(slot) = pend.iter_mut().find(|(n, _)| *n == note) {
-                slot.1 = part;
-            } else if self.looper_sustain_pending_len < self.looper_sustain_pending.len() {
-                self.looper_sustain_pending[self.looper_sustain_pending_len] = (note, part);
-                self.looper_sustain_pending_len += 1;
-            } else {
-                // Pending full: old behavior (write the off immediately),
-                // counted so the loss stays visible.
-                crate::metrics::METRICS.note_looper_pending_overflow();
-                self.looper.record_event(note, velocity, part);
-            }
-            return;
-        }
-        if velocity > 0 {
-            // Re-strike resolve (live report: "random long tails"): strike-1
-            // deferred under the pedal, re-strike at t2 — pending still holds
-            // ONE entry, so pedal-up flush wrote only off(pedal-up) and
-            // strike-1 hung from on(t1) to pedal-up. The strike itself must
-            // resolve the pending off NOW: write it at the CURRENT tick
-            // (direct looper write, like a flush entry — the pedal is still
-            // down, the defer branch must NOT re-catch it) and drop the
-            // entry, so this strike's own off defers fresh. Stream:
-            // on(t1), off(t2), on(t2), off(pedal-up). Entry part = holder
-            // part; the looper's active_notes guard still applies (holder
-            // unchanged until the new on below). RT-safe: fixed-array ops.
-            if self.sustain.load(std::sync::atomic::Ordering::Relaxed)
-                && self.looper.is_capturing()
-                && self.looper_sustain_pending_len > 0
-            {
-                let pend = &self.looper_sustain_pending[..self.looper_sustain_pending_len];
-                if let Some(idx) = pend.iter().position(|(n, _)| *n == note) {
-                    let (pn, ppart) = self.looper_sustain_pending[idx];
-                    // Pending is unordered (dedup keyed by note): swap-remove.
-                    let last = self.looper_sustain_pending_len - 1;
-                    self.looper_sustain_pending[idx] = self.looper_sustain_pending[last];
-                    self.looper_sustain_pending_len = last;
-                    self.looper.record_event(pn, 0, ppart);
-                }
-            }
-        }
         self.looper.record_event(note, velocity, part);
-    }
-
-    /// Writes all deferred (sustain-held) note-offs to the looper and clears
-    /// the pending list. Called from set_sustain on pedal-up and before every
-    /// capture exit. Entries are force-written (`defer_ok = false`): during a
-    /// capture exit the pedal may still be DOWN, so the defer branch must not
-    /// re-catch them. The looper's active_notes guard still applies on the
-    /// flush path (a pending off whose note was force-cleared by a wrap is
-    /// dropped, not written). Flush on empty pending = no-op.
-    fn flush_looper_sustain_pending(&mut self) {
-        for i in 0..self.looper_sustain_pending_len {
-            let (note, part) = self.looper_sustain_pending[i];
-            self.record_for_looper(note, 0, part, false);
-        }
-        self.looper_sustain_pending_len = 0;
     }
 
     /// Master transport (#32): start both transports (drums + looper).
@@ -767,9 +686,6 @@ impl SynthEngine {
     /// first, then stops (stop() flags needs_note_offs; actual note-offs
     /// drain on the next looper tick, как и в ручном Stop).
     pub fn master_stop(&mut self) {
-        // Sustain capture: any pending note-offs must land in the loop before
-        // trim/toggle decide its final content (exit #1 of the capture exits).
-        self.flush_looper_sustain_pending();
         self.looper_arm_pending = false;
         // Стоп посреди quantized capture: обрезать луп до записанных
         // циклов (события + длина), иначе он остаётся cycle*64 с тишиной
@@ -797,7 +713,6 @@ impl SynthEngine {
             crate::synth::looper::LooperState::Playing => self.looper.toggle_play(),
             _ => {}
         }
-        debug_assert_eq!(self.looper_sustain_pending_len, 0, "master_stop: pending must be flushed");
     }
 
     /// Master transport: toggle play — if anything plays, stop everything;
@@ -923,14 +838,7 @@ impl SynthEngine {
                 | crate::synth::looper::LooperState::Idle
                 | crate::synth::looper::LooperState::Playing
         ) {
-            // Sustain capture exit #4: pending offs land in the loop before
-            // the close (flush is a no-op when empty).
-            self.flush_looper_sustain_pending();
             self.looper.toggle_record();
-            debug_assert_eq!(
-                self.looper_sustain_pending_len, 0,
-                "free close: pending must be flushed"
-            );
         }
     }
 
@@ -1122,8 +1030,7 @@ impl SynthEngine {
                         self.route_note_off(i, note);
                         // Whole-performance recording: tag with the part that
                         // receives the off (looper replay routes per part id).
-                        // defer_ok: user MIDI off — subject to sustain capture.
-                        self.record_for_looper(note, 0, i as u8, true);
+                        self.record_for_looper(note, 0, i as u8);
                     }
                 } else {
                     for i in 0..self.parts.len() {
@@ -1137,7 +1044,7 @@ impl SynthEngine {
                             // looper.record_event; split overlap активных нот
                             // двух частей — оверрайд одиночного слота
                             // active_notes остаётся accepted.
-                            self.record_for_looper(note, velocity, i as u8, false);
+                            self.record_for_looper(note, velocity, i as u8);
                         }
                     }
                 }
@@ -1158,8 +1065,7 @@ impl SynthEngine {
                         self.route_note_off(i, note);
                         // Whole-performance recording: tag with the part that
                         // receives the off (looper replay routes per part id).
-                        // defer_ok: user MIDI off — subject to sustain capture.
-                        self.record_for_looper(note, 0, i as u8, true);
+                        self.record_for_looper(note, 0, i as u8);
                     }
                 }
             }
@@ -1892,23 +1798,9 @@ impl SynthEngine {
         match event {
             ControlEvent::LooperRecord => { self.looper.start_record(); }
             ControlEvent::LooperStopRecord => {
-                // Sustain capture exits #6/#7: pending offs land in the loop
-                // before the capture ends (no-op when pending is empty).
-                self.flush_looper_sustain_pending();
                 self.looper.stop_record();
-                debug_assert_eq!(
-                    self.looper_sustain_pending_len, 0,
-                    "LooperStopRecord: pending must be flushed"
-                );
             }
-            ControlEvent::LooperTogglePlay => {
-                self.flush_looper_sustain_pending();
-                self.looper.toggle_play();
-                debug_assert_eq!(
-                    self.looper_sustain_pending_len, 0,
-                    "LooperTogglePlay: pending must be flushed"
-                );
-            }
+            ControlEvent::LooperTogglePlay => { self.looper.toggle_play(); }
             ControlEvent::LooperUndo => { self.looper.undo(); }
             ControlEvent::LooperClear => { self.looper.clear(); }
             ControlEvent::LooperSetBars { bars } => { self.looper.bars = bars; }
@@ -2356,14 +2248,7 @@ impl SynthEngine {
                 if self.looper_finish_pending {
                     self.looper_finish_pending = false;
                     self.looper_overdub_active = false;
-                    // Sustain capture exit #5: pending offs belong in the
-                    // layer being closed, not the next one.
-                    self.flush_looper_sustain_pending();
                     self.looper.toggle_record(); // Overdubbing -> Playing
-                    debug_assert_eq!(
-                        self.looper_sustain_pending_len, 0,
-                        "layer finish: pending must be flushed"
-                    );
                 }
             } else if boundary && self.looper_arm_pending {
                 self.looper_arm_pending = false;
@@ -2389,9 +2274,6 @@ impl SynthEngine {
                 // Закрытие — ТОЛЬКО по Rec (finish_pending). Безостановочный режим.
                 if self.looper_finish_pending {
                     self.looper_finish_pending = false;
-                    // Sustain capture exit #2: flush BEFORE trim, so pending
-                    // offs are trimmed on the same rules as everything else.
-                    self.flush_looper_sustain_pending();
                     let kept = self.looper_rec_cycles.saturating_mul(self.looper_cycle_ticks);
                     self.looper.trim_after(kept);
                     self.looper.set_loop_len_ticks(kept);
@@ -2403,10 +2285,6 @@ impl SynthEngine {
                     self.set_master_rec_state(0, 0);
                     self.drum_engine.set_recording(false); // сетка тоже разармирована
                     self.looper.toggle_record(); // Recording/Overdubbing -> Playing
-                    debug_assert_eq!(
-                        self.looper_sustain_pending_len, 0,
-                        "quantized close: pending must be flushed"
-                    );
                 } else {
                     // Новый цикл начался: логическая длина +1, ёмкость с запасом
                     self.looper_rec_cycles += 1;
@@ -2433,14 +2311,7 @@ impl SynthEngine {
                 // «CLOSING» с мёртвыми +1/−1 (audit rhythm #1).
                 self.set_master_rec_state(0, 0);
                 self.drum_engine.set_recording(false);
-                // Sustain capture exit #3: clock died mid-capture — pending
-                // offs still belong in the loop (flush is a no-op when empty).
-                self.flush_looper_sustain_pending();
                 self.looper.toggle_record();
-                debug_assert_eq!(
-                    self.looper_sustain_pending_len, 0,
-                    "fallback close: pending must be flushed"
-                );
             }
         }
 
@@ -2586,8 +2457,7 @@ impl SynthEngine {
                         // Source-consistent recording: per part, like the
                         // note dispatch loop (used to be one active-part
                         // event — the loop replayed arps on one part only).
-                        // defer_ok=false: ARP-offs are rhythmic — never deferred.
-                        self.record_for_looper(off_note, 0, i as u8, false);
+                        self.record_for_looper(off_note, 0, i as u8);
                     }
                 }
                 if let Some((note, vel)) = arp_on {
@@ -2595,7 +2465,7 @@ impl SynthEngine {
                         if !self.parts[i].enabled || self.parts[i].mute { continue; }
                         // Мультитрек: писать только реально звучащую часть
                         if self.route_note_on(i, note, vel) {
-                            self.record_for_looper(note, vel, i as u8, false);
+                            self.record_for_looper(note, vel, i as u8);
                         }
                     }
                 }
@@ -2607,6 +2477,17 @@ impl SynthEngine {
             let looper_events = self.looper.tick();
             for &(note, vel, part_id) in &looper_events {
                 if note == 0 && vel == 0 && part_id == 255 { break; }
+                // Replayed sustain-pedal event (looper::record_sustain, part
+                // sentinel 255): apply to the SHARED global sustain, same as
+                // the CC64 handler — accepted trade-off (user decision
+                // 2026-12-04): a replayed pedal presses the pedal for every
+                // part, like a DAW playing back a CC64 lane. Goes through
+                // apply_sustain, NOT set_sustain: during Overdubbing the
+                // replay must not re-record the event into the new layer.
+                if part_id == 255 {
+                    self.apply_sustain(vel > 0);
+                    continue;
+                }
                 let pi = part_id as usize;
                 if self.parts.get(pi).map(|p| !p.enabled).unwrap_or(true) { continue; }
                 if self.parts[pi].note_mode != NOTE_MODE_POLY {

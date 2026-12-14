@@ -5,12 +5,15 @@ use mini_midi_synth::synth::looper::LooperState;
 use mini_midi_synth::synth::{ControlEvent, MidiEvent, SynthEngine};
 use std::sync::atomic::Ordering;
 
-// Sustain-capture characterization (plan fix/looper-sustain-capture, Task 1).
+// Sustain capture — DAW-canonical (user decision 2026-12-04, заменяет
+// deferred note-off дизайн b510437/79af4f2).
 //
-// Цель: пока педаль (CC64/SetSustain) ВНИЗУ, note-off ОТКЛАДЫВАЕТСЯ — в лупер
-// он пишется в момент pedal-UP, а не отпускания клавиши. Сейчас отложенной
-// записи нет: off пишется сразу при key-release — таргет-тесты (TC1/5/6/7/8/9)
-// RED до Task 2, регрессионные замки (TC2/3/4/10) GREEN.
+// Note-off пишется ВСЕГДА в момент отпускания клавиши (никакого defer,
+// pending и flush). Педаль пишется ОТДЕЛЬНОЙ дорожкой событий в петлю
+// (note=64, part_id=255, velocity 1/0 = down/up) и РЕПЛЕИТСЯ: при
+// воспроизведении луп нажимает/отпускает ОБЩУЮ глобальную педаль —
+// реплеенные ноты сустейнятся ровно как сыграны (принятый trade-off:
+// реплей педали давит педаль для всех партов, как CC64-дорожка в DAW).
 //
 // Все тесты атомарные (handle_control + tick_block), как tc13/tc14.
 // Позиции в display() нормированы на ДЛИНУ закрытой петли: во время
@@ -346,7 +349,7 @@ fn tc12_cycle_remove_cuts_last_cycle() {
 }
 
 // ---------------------------------------------------------------------------
-// Sustain capture (Task 1, TC1-TC10)
+// Sustain capture (DAW-canonical: offs at key release, pedal as loop events)
 // ---------------------------------------------------------------------------
 
 /// (position, layer_id) of every recorded event for `note`;
@@ -360,6 +363,18 @@ fn note_events(e: &SynthEngine, note: u8, off: bool) -> Vec<(f32, u8)> {
             ev.note == note && if off { ev.velocity == 0 } else { ev.velocity > 0 }
         })
         .map(|ev| (ev.position, ev.layer_id))
+        .collect()
+}
+
+/// (position, velocity) of recorded sustain-pedal lane events
+/// (note = 64, part_id = 255): velocity 1 = pedal down, 0 = up.
+fn pedal_events(e: &SynthEngine) -> Vec<(f32, u8)> {
+    let disp = e.looper.display();
+    let disp = disp.lock().unwrap();
+    disp.events
+        .iter()
+        .filter(|ev| ev.note == 64 && ev.part_id == 255)
+        .map(|ev| (ev.position, ev.velocity))
         .collect()
 }
 
@@ -384,65 +399,134 @@ fn capture_at_boundary(e: &mut SynthEngine) {
     run(e, steps(13)); // граница: захват, playback_tick ~0 (±блок)
 }
 
-/// TC1 (sustain_captured): педаль внизу, клавиша отпущена под педалью —
-/// TARGET: off пишется в момент pedal-UP (~позиция 0.25), а НЕ при
-/// key-release (~0.0625). RED до Task 2 (отложенной записи нет — off
-/// записывается сразу при key-release).
+/// Педаль внизу, нота под ней, pedal-up — off пишется В МОМЕНТ ОТПУСКАНИЯ
+/// КЛАВИШИ (короткий, как сыграно), НЕ в pedal-up. Педальная дорожка: ровно
+/// 2 события (down на нажатии ~0.065, up на отпускании ~0.193).
 #[test]
-fn sustain_captured() {
+fn sustain_offs_recorded_at_key_release() {
     let mut e = engine();
     capture_at_boundary(&mut e);
-    run(&mut e, steps(1)); // key-release ~тик 6000 (позиция ~0.0625)
+    run(&mut e, steps(1)); // ~тик 6272
+    let _ = e.handle_control(ControlEvent::SetSustain { on: true }); // down ~6272
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
-    let _ = e.handle_control(ControlEvent::SetSustain { on: true });
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // клавиша вверх
-    run(&mut e, steps(3)); // pedal-UP ~тик 24000 (позиция ~0.25)
-    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // TARGET: off здесь
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // key-release ~6272
+    run(&mut e, steps(2)); // ~тик 18560
+    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // up ~18560
     close_one_cycle(&mut e);
     let offs = note_events(&e, 60, true);
-    assert_eq!(offs.len(), 1, "ровно один off для ноты 60");
+    assert_eq!(offs.len(), 1, "ровно один off(60): {:?}", offs);
     assert!(
-        offs[0].0 > 0.2 && offs[0].0 < 0.31,
-        "off должен сидеть в pedal-up (~0.25), а не в key-release (~0.0625): {}",
-        offs[0].0
+        offs[0].0 > 0.03 && offs[0].0 < 0.12,
+        "off КОРОТКИЙ: в key-release (~0.065), НЕ в pedal-up (~0.193): {}", offs[0].0
     );
     let ons = note_events(&e, 60, false);
-    assert!(!ons.is_empty() && ons[0].0 < 0.1, "on у старта захвата");
+    assert_eq!(ons.len(), 1, "ровно один on(60)");
+    let ped = pedal_events(&e);
+    assert_eq!(ped.len(), 2, "ровно 2 педальных события (down/up): {:?}", ped);
+    assert_eq!(ped[0].1, 1, "первое событие — pedal down");
+    assert_eq!(ped[1].1, 0, "второе событие — pedal up");
+    assert!(
+        ped[0].0 > 0.03 && ped[0].0 < 0.12,
+        "down на нажатии (~0.065): {}", ped[0].0
+    );
+    assert!(
+        ped[1].0 > 0.14 && ped[1].0 < 0.25,
+        "up на отпускании (~0.193): {}", ped[1].0
+    );
 }
 
-/// TC2 (регрессионный замок, GREEN и до Task 2): педаль отпущена ДО
-/// key-release — off пишется немедленно в момент note-off (~0.125),
-/// никаких артефактов отложенной записи.
+/// Реплей: луп ВОСПРОИЗВОДИТ педаль — атом sustain переключается на
+/// записанных down/up (down ~тик 6272, up ~18560), как CC64-дорожка в DAW.
+#[test]
+fn sustain_events_recorded_and_replayed() {
+    let mut e = engine();
+    capture_at_boundary(&mut e);
+    run(&mut e, steps(1)); // ~тик 6272
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    let _ = e.handle_control(ControlEvent::SetSustain { on: true }); // down ~6272
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // key-release ~6272
+    run(&mut e, steps(2)); // ~тик 18560
+    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // up ~18560
+    close_one_cycle(&mut e);
+    assert_eq!(pedal_events(&e).len(), 2, "down+up записаны");
+    // Детерминированный реплей с тика 0
+    let _ = e.handle_control(ControlEvent::MasterStop);
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    let sus = |e: &SynthEngine| e.sustain_atom().load(Ordering::Relaxed);
+    assert!(!sus(&e), "педаль вверх перед реплеем");
+    run(&mut e, steps(1)); // playback ~6016 < 6272: down ещё не сыгран
+    assert!(!sus(&e), "до down (~0.065) педаль ещё вверх");
+    run(&mut e, steps(1)); // playback ~12032 > 6272: down сыгран
+    assert!(sus(&e), "реплей нажал педаль (down ~тик 6272)");
+    run(&mut e, steps(1)); // playback ~18048 < 18560: ещё держится
+    assert!(sus(&e), "педаль держится до записанного up");
+    run(&mut e, steps(1)); // playback ~24064 > 18560: up сыгран
+    assert!(!sus(&e), "реплей отпустил педаль (up ~тик 18560)");
+}
+
+/// Рестираи той же ноты под педалью: никаких отложенных offs — каждый off
+/// ровно на СВОЁМ key-release, ничего не переезжает в pedal-up («случайных
+/// длинных хвостов» по дизайну быть не может).
+#[test]
+fn sustain_no_defer_no_hang() {
+    let mut e = engine();
+    capture_at_boundary(&mut e);
+    run(&mut e, steps(1)); // ~тик 6272
+    let _ = e.handle_control(ControlEvent::SetSustain { on: true });
+    for _ in 0..3 {
+        e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+        e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // off сразу
+        run(&mut e, steps(1)); // рестирай через шаг (~6016 тиков)
+    }
+    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // up ~24320
+    close_one_cycle(&mut e);
+    let ons = note_events(&e, 60, false);
+    assert_eq!(ons.len(), 3, "3 рестирая = 3 ons: {:?}", ons);
+    let offs: Vec<f32> = note_events(&e, 60, true).iter().map(|(p, _)| *p).collect();
+    assert_eq!(offs.len(), 3, "ровно 3 offs — по одному на key-release: {:?}", offs);
+    for (i, p) in offs.iter().enumerate() {
+        let expect = (6272 + 6016 * i as i64) as f32 / 96000.0;
+        assert!(
+            (p - expect).abs() < 0.02,
+            "off #{i} на своём key-release (~{expect:.4}): {p:.4}"
+        );
+    }
+    assert_eq!(pedal_events(&e).len(), 2, "педальная дорожка не разрослась");
+}
+
+/// TC2 (регрессионный замок): педаль отпущена ДО key-release — off пишется
+/// немедленно в момент note-off (~0.128), педальные события вниз/вверх
+/// записываются и не мешают нотам.
 #[test]
 fn sustain_off_before_key_release_immediate() {
     let mut e = engine();
     capture_at_boundary(&mut e);
-    run(&mut e, steps(1)); // ~тик 6000
-    let _ = e.handle_control(ControlEvent::SetSustain { on: true });
+    run(&mut e, steps(1)); // ~тик 6272
+    let _ = e.handle_control(ControlEvent::SetSustain { on: true }); // down @6272
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 62, velocity: 100 });
-    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // педаль вверх, клавиши не трогали
-    run(&mut e, steps(1)); // key-release ~тик 12000 (позиция ~0.125)
+    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // up @6272
+    run(&mut e, steps(1)); // key-release ~тик 12288 (позиция ~0.128)
     e.handle_event(MidiEvent::NoteOff { channel: 0, note: 62 });
     close_one_cycle(&mut e);
     let offs = note_events(&e, 62, true);
     assert_eq!(offs.len(), 1, "ровно один off");
     assert!(
-        offs[0].0 > 0.08 && offs[0].0 < 0.17,
-        "off при key-release (~0.125): {}", offs[0].0
+        offs[0].0 > 0.09 && offs[0].0 < 0.17,
+        "off при key-release (~0.128): {}", offs[0].0
     );
 }
 
-/// TC3 (GREEN сейчас; flush-vs-clear при стопе — дизайн Task 2): педаль
-/// внизу с ожидающим off, MasterStop посреди захвата — без паники, петля
-/// вменяемая (обрезана до записанных циклов, контент жив).
+/// TC3 (лок на sane-стоп): педаль внизу посреди захвата, MasterStop — без
+/// паники, петля вменяемая (обрезана до записанных циклов, нота + off живы,
+/// off на key-release, ничего не теряется и не дописывается на стопе).
 #[test]
-fn sustain_pending_master_stop_sane() {
+fn sustain_master_stop_sane() {
     let mut e = engine();
     capture_at_boundary(&mut e);
-    run(&mut e, steps(1));
+    run(&mut e, steps(1)); // ~тик 6272
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
-    let _ = e.handle_control(ControlEvent::SetSustain { on: true });
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // pending в TARGET
+    let _ = e.handle_control(ControlEvent::SetSustain { on: true }); // down
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // off @6272
     let _ = e.handle_control(ControlEvent::MasterStop); // посреди захвата
     assert!(matches!(e.looper.state, LooperState::Idle), "стоп = Idle");
     assert!(
@@ -451,19 +535,17 @@ fn sustain_pending_master_stop_sane() {
     );
     let ons = note_events(&e, 60, false);
     assert!(!ons.is_empty(), "нота цикла 1 сохранена");
-    // Task 2 strengthening: MasterStop ФЛУШИТ отложенный off в петлю
-    // (до trim_after) — off в display после стопа, на момент стопа
-    // (~0.0625), а не потерян и не в pedal-up.
     let offs = note_events(&e, 60, true);
-    assert_eq!(offs.len(), 1, "pending off флушится в петлю при MasterStop: {:?}", offs);
+    assert_eq!(offs.len(), 1, "off не потерян при стопе: {:?}", offs);
     assert!(
         offs[0].0 < 0.2,
-        "off в момент стопа (~0.0625), не потерян: {}", offs[0].0
+        "off на key-release (~0.065), не потерян: {}", offs[0].0
     );
+    assert_eq!(pedal_events(&e).len(), 1, "pedal-down записан, up-мусора нет");
 }
 
-/// TC4 (регрессионный замок, GREEN): pedal up/down БЕЗ записи — set_sustain
-/// ведёт себя как раньше: без паники, лупер не тронут.
+/// TC4 (регрессионный замок): pedal up/down БЕЗ записи — set_sustain ведёт
+/// себя как раньше: без паники, лупер не тронут.
 #[test]
 fn sustain_not_recording_untouched() {
     let mut e = engine();
@@ -478,181 +560,34 @@ fn sustain_not_recording_untouched() {
     assert_eq!(e.looper.len(), 0, "без захвата лупер пуст");
 }
 
-/// TC5: аккорд (3 ноты) под педалью — TARGET: все offs отложены к pedal-UP
-/// (~0.25). RED до Task 2 (сейчас все offs при key-release ~0.0625).
-#[test]
-fn sustain_chord_all_deferred() {
-    let mut e = engine();
-    capture_at_boundary(&mut e);
-    run(&mut e, steps(1)); // ~тик 6000
-    for n in [60u8, 64, 67] {
-        e.handle_event(MidiEvent::NoteOn { channel: 0, note: n, velocity: 100 });
-    }
-    let _ = e.handle_control(ControlEvent::SetSustain { on: true });
-    for n in [60u8, 64, 67] {
-        e.handle_event(MidiEvent::NoteOff { channel: 0, note: n }); // key-release
-    }
-    run(&mut e, steps(3)); // pedal-UP ~тик 24000 (позиция ~0.25)
-    let _ = e.handle_control(ControlEvent::SetSustain { on: false });
-    close_one_cycle(&mut e);
-    for n in [60u8, 64, 67] {
-        let offs = note_events(&e, n, true);
-        assert_eq!(offs.len(), 1, "один off для {n}");
-        assert!(
-            offs[0].0 > 0.2 && offs[0].0 < 0.31,
-            "off {n} в pedal-up (~0.25): {}", offs[0].0
-        );
-    }
-}
-
-/// TC6: рестирай той же ноты под педалью при уже отложенном off — TARGET:
-/// рестирай сам разрешает pending: off strike-1 пишется на тике рестирая
-/// (иначе strike-1 висит от on(t1) до pedal-up — живой репорт «случайные
-/// длинные хвосты»). Итоговый стрим: on(t1), off(t2), on(t2), off(pedal-up):
-/// 2 offs — на тике рестирая (~0.0625) и в pedal-up (~0.25).
-#[test]
-fn sustain_restrike_resolves_pending_at_strike() {
-    let mut e = engine();
-    capture_at_boundary(&mut e);
-    run(&mut e, steps(1)); // ~тик 6000
-    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
-    let _ = e.handle_control(ControlEvent::SetSustain { on: true });
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // pending
-    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 }); // рестирай: off strike-1 ЗДЕСЬ
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // свежий pending
-    run(&mut e, steps(3)); // pedal-UP ~тик 24000
-    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // flush: off strike-2
-    close_one_cycle(&mut e);
-    let offs = note_events(&e, 60, true);
-    assert_eq!(offs.len(), 2, "off(t2 рестирай) + off(pedal-up): {:?}", offs);
-    let mut pos: Vec<f32> = offs.iter().map(|(p, _)| *p).collect();
-    pos.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    assert!(
-        pos[0] > 0.03 && pos[0] < 0.12,
-        "off strike-1 на тике рестирая (~0.0625): {}", pos[0]
-    );
-    assert!(
-        pos[1] > 0.2 && pos[1] < 0.31,
-        "off strike-2 в pedal-up (~0.25): {}", pos[1]
-    );
-}
-
-/// TC7: педаль держится ЧЕРЕЗ wrap замкнутой петли (overdub-слой): на wrap
-/// forced-off чистит active_notes, поздний flush отсекается guard'ом —
-/// TARGET: off в лупе НЕ появляется вовсе (звук слышен до wrap, обрезка —
-/// playback-side). RED до Task 2 (сейчас off пишется при key-release).
-/// Wrap с forced-off бывает только на замкнутой петле (Во время захвата тики
-/// непрерывны, mod.rs:2246), поэтому сценарий строится на overdub-слое.
-#[test]
-fn sustain_pending_across_wrap_guard_dropped() {
-    let mut e = engine();
-    capture_at_boundary(&mut e);
-    run(&mut e, steps(1));
-    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 });
-    close_one_cycle(&mut e); // базовая петля = 1 цикл
-    // Overdub-слой: Ovr -> граница -> Overdubbing
-    let _ = e.handle_control(ControlEvent::MasterOverdub);
-    run(&mut e, steps(16));
-    assert!(matches!(e.looper.state, LooperState::Overdubbing));
-    run(&mut e, steps(1)); // ~тик 6000
-    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 70, velocity: 100 });
-    let _ = e.handle_control(ControlEvent::SetSustain { on: true });
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 70 }); // pending
-    run(&mut e, steps(15)); // через wrap (тик 96000): forced-off чистит active
-    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // поздний flush — мимо
-    let _ = e.handle_control(ControlEvent::MasterOverdub); // закрыть слой
-    run(&mut e, steps(16));
-    assert!(matches!(e.looper.state, LooperState::Playing), "слой закрыт");
-    assert_eq!(note_events(&e, 70, true).len(), 0, "off через wrap не пишется");
-    assert!(!note_events(&e, 70, false).is_empty(), "on слоя записан");
-}
-
-/// TC8: отложенная запись работает и в Overdubbing — TARGET: off слоя в
-/// pedal-UP (on + 2 шага), а не в key-release. RED до Task 2.
-#[test]
-fn sustain_overdub_deferred() {
-    let mut e = engine();
-    capture_at_boundary(&mut e);
-    run(&mut e, steps(1));
-    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 });
-    close_one_cycle(&mut e);
-    let _ = e.handle_control(ControlEvent::MasterOverdub);
-    run(&mut e, steps(16));
-    assert!(matches!(e.looper.state, LooperState::Overdubbing));
-    run(&mut e, steps(1)); // key-release ~тик 6000 (позиция ~0.0625)
-    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 70, velocity: 100 });
-    let _ = e.handle_control(ControlEvent::SetSustain { on: true });
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 70 });
-    run(&mut e, steps(2)); // pedal-UP = key-release + 2 шага
-    let _ = e.handle_control(ControlEvent::SetSustain { on: false });
-    let _ = e.handle_control(ControlEvent::MasterOverdub);
-    run(&mut e, steps(16));
-    assert!(matches!(e.looper.state, LooperState::Playing));
-    let offs = note_events(&e, 70, true);
-    assert_eq!(offs.len(), 1, "один off слоя");
-    // Оверdub-граница пересекается СЕРЕДИНЕ run(steps(16)): key-release
-    // реально ~0.13, pedal-up = +2 шага (~0.25). Ось — позиция ON-события.
-    let ons = note_events(&e, 70, false);
-    assert_eq!(ons.len(), 1, "один on слоя");
-    assert!(
-        offs[0].0 > ons[0].0 + 0.10 && offs[0].0 < ons[0].0 + 0.16,
-        "off слоя в pedal-up (on + 2 шага = +0.125): off {} on {}",
-        offs[0].0, ons[0].0
-    );
-}
-
-/// TC9: AllNotesOff (CC123) при захвате с ожидающим off — TARGET:
-/// set_sustain(0) сначала flush'ит отложенный off (позиция ~0.1875 = момент
-/// AllNotesOff), потом глушит. RED до Task 2 (off сейчас в key-release ~0.0625).
-#[test]
-fn sustain_all_notes_off_flushes_pending() {
-    let mut e = engine();
-    capture_at_boundary(&mut e);
-    run(&mut e, steps(1)); // ~тик 6000
-    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
-    let _ = e.handle_control(ControlEvent::SetSustain { on: true });
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // pending
-    run(&mut e, steps(2)); // AllNotesOff ~тик 18000 (позиция ~0.1875)
-    let _ = e.handle_control(ControlEvent::AllNotesOff); // set_sustain(0) -> flush
-    close_one_cycle(&mut e);
-    let offs = note_events(&e, 60, true);
-    assert_eq!(offs.len(), 1, "один off для ноты 60");
-    assert!(
-        offs[0].0 > 0.14 && offs[0].0 < 0.24,
-        "off должен попасть в момент AllNotesOff (~0.1875): {}", offs[0].0
-    );
-}
-
-/// TC10 (регрессионный замок, GREEN; лок для Task 2): парт с
-/// sustain_enabled=false — его off пишется НЕМЕДЛЕННО при key-release (~0.0625),
-/// отложение педали его не касается.
+/// TC10 (регрессионный замок): парт с sustain_enabled=false — off пишется
+/// НЕМЕДЛЕННО при key-release (~0.065): дизайн без defer делает это
+/// тривиально, лок остаётся на будущее.
 #[test]
 fn sustain_part_disabled_records_immediately() {
     let mut e = engine();
     capture_at_boundary(&mut e);
     let _ = e.handle_control(ControlEvent::SetPartSustain { part: 0, on: false });
-    run(&mut e, steps(1)); // ~тик 6000
+    run(&mut e, steps(1)); // ~тик 6272
     let _ = e.handle_control(ControlEvent::SetSustain { on: true }); // педаль глобально внизу
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 63, velocity: 100 });
     e.handle_event(MidiEvent::NoteOff { channel: 0, note: 63 }); // key-release: сразу
-    run(&mut e, steps(3)); // pedal-UP ~тик 24000
+    run(&mut e, steps(3)); // pedal-UP ~тик 24320
     let _ = e.handle_control(ControlEvent::SetSustain { on: false });
     close_one_cycle(&mut e);
     let offs = note_events(&e, 63, true);
     assert_eq!(offs.len(), 1, "один off");
     assert!(
         offs[0].0 > 0.03 && offs[0].0 < 0.12,
-        "парт без sustain: off при key-release (~0.0625), НЕ в pedal-up: {}", offs[0].0
+        "парт без sustain: off при key-release (~0.065), НЕ в pedal-up: {}", offs[0].0
     );
 }
 
-/// Слоёный сетап (регрессия на review b510437): пары 0 и 2 включены на одном
-/// диапазоне — note-on записывается в ОБА парта, active_notes[60] хранит
-/// ПОСЛЕДНИЙ (part 2). Отложенный off должен сесть в петлю с part_id
-/// держателя (2), иначе flush-guard его отбросит и нота зависнет на каждом
-/// проходе петли.
+/// Слоёный сетап: пары 0 и 2 включены на одном диапазоне — note-on
+/// записывается в ОБА парта, looper active_notes[60] хранит ПОСЛЕДНИЙ
+/// (part 2). Off (пишется при key-release) принадлежит держателю ноты (2) —
+/// иначе guard looper.record_event его отбросил бы и нота зависала бы на
+/// каждом проходе петли.
 #[test]
 fn sustain_layered_holder_off_recorded() {
     let mut e = engine();
@@ -662,12 +597,12 @@ fn sustain_layered_holder_off_recorded() {
     run(&mut e, steps(3));
     let _ = e.handle_control(ControlEvent::MasterRecord); // arm
     run(&mut e, steps(13)); // граница: захват
-    run(&mut e, steps(1)); // ~тик 6000
+    run(&mut e, steps(1)); // ~тик 6272
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 }); // пары 0+2, holder = 2
     let _ = e.handle_control(ControlEvent::SetSustain { on: true });
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // pending
-    run(&mut e, steps(3)); // pedal-UP ~тик 24000
-    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // flush
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // key-release: сразу
+    run(&mut e, steps(3));
+    let _ = e.handle_control(ControlEvent::SetSustain { on: false });
     close_one_cycle(&mut e);
     let disp = e.looper.display();
     let disp = disp.lock().unwrap();
@@ -681,11 +616,9 @@ fn sustain_layered_holder_off_recorded() {
     );
 }
 
-/// Сплит (регрессия на final review a11582f): part0 = 0..60, part1 = 61..127.
-/// Нота 60 звучит ТОЛЬКО в part0 (part1 вне диапазона, route_note_on не
-/// прозвучал — active_notes[60] = 0). Конфиг-гейты (enabled/sustain_enabled
-/// part1) пропускали запись part1 → overwrote → flush-guard отбрасывал off →
-/// зависшая нота. Гейт должен быть по ДЕРЖАТЕЛЮ.
+/// Сплит: part0 = 0..60, part1 = 61..127. Нота 60 звучит ТОЛЬКО в part0
+/// (part1 вне диапазона, route_note_on не прозвучал — active_notes[60] = 0).
+/// Off при key-release пишется с part_id держателя (0).
 #[test]
 fn sustain_split_holder_off_recorded() {
     let mut e = engine();
@@ -697,12 +630,12 @@ fn sustain_split_holder_off_recorded() {
     run(&mut e, steps(3));
     let _ = e.handle_control(ControlEvent::MasterRecord); // arm
     run(&mut e, steps(13)); // граница: захват
-    run(&mut e, steps(1)); // ~тик 6000
+    run(&mut e, steps(1)); // ~тик 6272
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 }); // holder = part 0
     let _ = e.handle_control(ControlEvent::SetSustain { on: true });
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // pending
-    run(&mut e, steps(3)); // pedal-UP ~тик 24000
-    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // flush
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // key-release: сразу
+    run(&mut e, steps(3)); // pedal-UP ~тик 24320
+    let _ = e.handle_control(ControlEvent::SetSustain { on: false });
     close_one_cycle(&mut e);
     let disp = e.looper.display();
     let disp = disp.lock().unwrap();

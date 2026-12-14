@@ -1136,6 +1136,9 @@ impl App {
             let mut info: Vec<(u8, Vec<u8>)> = Vec::new();
             for ev in &display.events {
                 if ev.velocity == 0 { continue; }
+                // Sustain-pedal lane (part sentinel 255) — not a note, not a
+                // layer's part (self.parts[255] would panic below).
+                if ev.part_id == 255 { continue; }
                 if let Some((_, parts)) = info.iter_mut().find(|(l, _)| *l == ev.layer_id) {
                     if !parts.contains(&ev.part_id) { parts.push(ev.part_id); }
                 } else {
@@ -1274,6 +1277,9 @@ impl App {
         // точек пропускаем, но НЕ выходим — playhead ниже рисуется всегда.
         let (mut min_note, mut max_note) = (127u8, 0u8);
         for ev in &events {
+            // Sustain-pedal lane (part 255): note field is the CC number, not
+            // a key — must not shift the vertical note range.
+            if ev.part_id == 255 { continue; }
             if ev.velocity > 0 {
                 min_note = min_note.min(ev.note);
                 max_note = max_note.max(ev.note);
@@ -1291,7 +1297,7 @@ impl App {
         let dot_w = (total_w / loop_steps as f32).clamp(2.0, 6.0);
         let dot_h = (height / (note_span / 2.0)).clamp(2.0, 5.0);
         for ev in &events {
-            if ev.velocity == 0 { continue; } // skip note-offs
+            if ev.velocity == 0 || ev.part_id == 255 { continue; } // skip note-offs + pedal lane
             let x = rect.left() + ev.position * total_w;
             let y = rect.bottom() - ((ev.note as f32 - note_lo) / note_span) * height;
             let color = part_colors[ev.part_id as usize % 8];
