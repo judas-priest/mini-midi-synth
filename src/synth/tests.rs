@@ -2444,3 +2444,82 @@ fn fs_cc81_tap_release_is_noop() {
     e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 0 });
     assert!((e.drum_engine.sequencer.bpm - bpm0).abs() < 1e-6, "releases must not feed tap tempo");
 }
+
+#[test]
+fn fs_mute_releases_voices_and_gates_new_notes() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::SetPartNoteMode { part: 0, mode: NOTE_MODE_BASS });
+    // Негатив: до fs-mute нота звучит.
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing()),
+        "note must sound before fs_mute"
+    );
+    // CC80 → fs_mute on (раскладка A=MUTE): голос в release, новые ноты гейтятся.
+    let _ = e.handle_control(ControlEvent::SetFootswitchActions([FS_MUTE, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP]));
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert!(e.parts[0].fs_mute, "fs_mute set");
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && v.is_releasing()),
+        "sounding voice must decay naturally (release, not kill)"
+    );
+    // Отпускаем клавишу 60 (голос уже в release — так BASS-latch не держит корень).
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 });
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 62, velocity: 100 });
+    assert!(
+        !e.parts[0].voices.iter().any(|v| v.active && v.note == 62 && !v.is_releasing()),
+        "new notes must be gated while fs_mute"
+    );
+    // CC80 press снова — off: новые ноты звучат.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert!(!e.parts[0].fs_mute);
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 64, velocity: 100 });
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && v.note == 64 && !v.is_releasing()),
+        "after unmute new notes must sound"
+    );
+}
+
+#[test]
+fn fs_mute_releases_pedal_held_note_naturally() {
+    let mut e = SynthEngine::new(FS_SR);
+    // POLY (дефолт) — канонический pedal-held путь (sustained_notes).
+    let _ = e.handle_control(ControlEvent::SetSustain { on: true });
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // pedal-held
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing()),
+        "pedal-held voice sustains"
+    );
+    let _ = e.handle_control(ControlEvent::SetFootswitchActions([FS_MUTE, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP]));
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    let held = e.parts[0].voices.iter().find(|v| v.active && v.src_note == 60)
+        .expect("pedal-held voice must still exist (decay, not click)");
+    assert!(held.is_releasing(), "fs_mute releases the pedal-held voice into natural decay");
+}
+
+#[test]
+fn fs_mute_is_per_part() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::SetPartNoteMode { part: 0, mode: NOTE_MODE_BASS });
+    let _ = e.handle_control(ControlEvent::SetPartNoteMode { part: 1, mode: NOTE_MODE_BASS });
+    let _ = e.handle_control(ControlEvent::SetFootswitchActions([FS_MUTE, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP]));
+    e.active_part.store(1, std::sync::atomic::Ordering::Relaxed);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert!(e.parts[1].fs_mute, "muted part");
+    assert!(!e.parts[0].fs_mute, "other part untouched");
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing()),
+        "part 0 notes must still sound"
+    );
+}
+
+#[test]
+fn fs_mute_double_press_toggles_twice() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::SetFootswitchActions([FS_MUTE, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP]));
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert!(!e.parts[0].fs_mute, "double press in one drain toggles twice (legally)");
+}

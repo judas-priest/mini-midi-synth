@@ -166,6 +166,10 @@ pub(super) struct Part {
     pub(super) ignore_mw: bool,
     pub(super) root_held: [bool; 128],   // keys currently physically held, for re-keying
     pub(super) root_active: Option<u8>,  // raw note currently sounding as the root
+    /// fs-mute (футсвич C+D, CC84): гейт новых нот этого парта. ОТДЕЛЬНО от
+    /// mute/mute_gain (те — 5ms-микс с мгновенной тишиной; fs-mute —
+    /// естественное затухание). Не персистится — живое транспортное состояние.
+    pub(super) fs_mute: bool,
     pub(super) breath: f32,            // CC2, 0..1
     pub(super) expression: f32,        // CC11, 0..1
     pub(super) sustain_pedal: f32,     // CC64: 0.0 or 1.0
@@ -225,6 +229,7 @@ impl Part {
             sf2_mono_stack: Vec::new(),
             keys_down: [false; 128],
             note_mode: NOTE_MODE_POLY, root_held: [false; 128], root_active: None,
+            fs_mute: false,
             sustain_enabled: true,
             ignore_pb: false, ignore_mw: false,
             breath: 0.0, expression: 1.0, sustain_pedal: 0.0,
@@ -698,6 +703,25 @@ impl Part {
         self.latch_held.clear();
         self.root_held = [false; 128];
         self.root_active = None;
+    }
+
+    /// fs-mute (футсвич C+D): естественно затухает — голоса в release-
+    /// огибающие + гейт новых нот (см. fs_mute в route_note_on). ОТДЕЛЬНО от
+    /// part.mute/mute_gain (те — 5ms-микс с мгновенной тишиной; blast radius
+    /// GUI/preset не задет). SamplerEngine параметр: SF2-release идёт через
+    /// sampler.part_all_notes_off(idx) — метод на ENGINE, не на Part.
+    /// Edge-gated: повторный вызов с тем же значением — no-op. Zero-allocation
+    /// (audio thread).
+    pub(super) fn set_fs_mute(&mut self, sampler: &mut SamplerEngine, idx: usize, on: bool) {
+        if self.fs_mute == on { return; }
+        self.fs_mute = on;
+        if on {
+            // natural decay: DSP-голоса в release; SF2 — канальный release.
+            for voice in &mut self.voices {
+                if voice.active && !voice.is_releasing() { voice.note_off(); }
+            }
+            sampler.part_all_notes_off(idx);
+        }
     }
 
     /// Pedal-up: разжать pedal-held (не key-held) голоса парта. Общий код

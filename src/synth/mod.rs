@@ -539,6 +539,9 @@ impl SynthEngine {
             (p.sf2_mode, p.transpose, p.min_note, p.max_note, p.vel_min, p.vel_max)
         };
         if raw < lo || raw > hi || velocity < vmin || velocity > vmax { return false; }
+        // fs-mute (футсвич C+D): центральный гейт — покрывает живую игру,
+        // арп и секвencer (все ноты идут через route_note_on).
+        if self.parts[i].fs_mute { return false; }
         let RootDecision::Sound { release, note } = self.parts[i].root_on(raw) else { return false };
         let tr = |n: u8| (n as i16 + transpose as i16).clamp(0, 127) as u8;
         if sf2_mode {
@@ -1275,7 +1278,16 @@ impl SynthEngine {
                             FS_TAP_TEMPO => self.footswitch_tap_tempo(),
                             FS_OCT_DOWN => self.footswitch_transpose(-12),
                             FS_OCT_UP => self.footswitch_transpose(12),
-                            _ => {} // MUTE — Task 4; NOOP — заглушка
+                            FS_MUTE => {
+                                // split-логика не нужна: parts и sampler —
+                                // разные поля, borrows disjoint.
+                                let part = self.active_part.load(std::sync::atomic::Ordering::Relaxed) as usize;
+                                if let Some(p) = self.parts.get_mut(part) {
+                                    let on = !p.fs_mute;
+                                    p.set_fs_mute(&mut self.sampler, part, on);
+                                }
+                            }
+                            _ => {} // NOOP — незанятый слот / CC84 до назначения
                         }
                     }
                     return;
