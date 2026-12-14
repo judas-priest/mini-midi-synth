@@ -793,6 +793,43 @@ impl App {
                     }
                 });
 
+                ui.add_space(theme::SP_SM);
+                // Footswitch (M-Vave Chocolate Plus): 4 dropdown'а A-D
+                // (CC 80-83); Mute = комбо C+D (CC84), фиксирован. Смена =
+                // config + push RT-копии + persist.
+                ui.heading("Footswitch");
+                let mut acts = self.core_state_ui.config.ui.footswitch_actions.clone();
+                crate::config::normalize_footswitch_actions(&mut acts);
+                let mut acts_changed = false;
+                egui::Grid::new("footswitch_actions")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        for (i, label) in ["A (CC80)", "B (CC81)", "C (CC82)", "D (CC83)"].iter().enumerate() {
+                            ui.label(*label);
+                            let sel = acts[i].clone();
+                            egui::ComboBox::from_id_salt(format!("fs_action_{i}"))
+                                .selected_text(&sel)
+                                .width(140.0)
+                                .show_ui(ui, |ui| {
+                                    for name in crate::config::FOOTSWITCH_ACTIONS {
+                                        if ui.selectable_label(*name == sel, name).clicked() {
+                                            acts[i] = name.to_string();
+                                            acts_changed = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+                        }
+                    });
+                ui.colored_label(theme::TEXT_SECONDARY, "Mute (natural decay) = combo C+D (CC84)");
+                if acts_changed {
+                    self.core_state_ui.config.ui.footswitch_actions = acts;
+                    let ids = crate::config::footswitch_action_ids(&self.core_state_ui.config.ui);
+                    let _ = self.core_state_ui.ctrl_tx.push(ControlEvent::SetFootswitchActions(ids));
+                    self.mark_config_dirty();
+                }
+
                 // SF2 SoundFont section
                 ui.add_space(theme::SP_LG);
                 ui.heading("SoundFont (SF2)");

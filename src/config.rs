@@ -278,6 +278,43 @@ pub struct UiSettings {
     /// окно открыто — переживает перезапуск.
     #[serde(default)]
     pub inst_browser_size: Option<[f32; 2]>,
+    /// Действия кнопок футсвича (CC 80-83), имена из FOOTSWITCH_ACTIONS.
+    /// Vec + normalize-on-load (не [String; 4]: кривой JSON длины ≠ 4 валит
+    /// весь конфиг — review M3).
+    #[serde(default = "default_footswitch_actions")]
+    pub footswitch_actions: Vec<String>,
+}
+
+/// Каталог действий футсвича (Settings UI). Индекс в массиве = RT-id
+/// (synth::FS_REC и т.д.) — порядок менять НЕЛЬЗЯ.
+pub const FOOTSWITCH_ACTIONS: [&str; 6] =
+    ["Rec", "Tap Tempo", "Oct Down", "Oct Up", "Mute", "Off"];
+
+fn default_footswitch_actions() -> Vec<String> {
+    ["Rec", "Tap Tempo", "Oct Down", "Oct Up"].iter().map(|s| s.to_string()).collect()
+}
+
+/// Нормализация до ровно 4 элементов: пэд «Off», лишнее срезается,
+/// неизвестные имена → «Off» (hand-edited config).
+pub fn normalize_footswitch_actions(v: &mut Vec<String>) {
+    v.truncate(4);
+    while v.len() < 4 { v.push("Off".to_string()); }
+    for a in v.iter_mut() {
+        if !FOOTSWITCH_ACTIONS.contains(&a.as_str()) { *a = "Off".to_string(); }
+    }
+}
+
+/// String → RT-id для SetFootswitchActions (config на GUI-потоке — ок).
+pub fn footswitch_action_ids(ui: &UiSettings) -> [u8; 4] {
+    let mut acts = ui.footswitch_actions.clone();
+    normalize_footswitch_actions(&mut acts);
+    let mut out = [crate::synth::FS_NOOP; 4];
+    for (i, a) in acts.iter().enumerate() {
+        out[i] = FOOTSWITCH_ACTIONS.iter().position(|&c| c == a)
+            .map(|p| p as u8)
+            .unwrap_or(crate::synth::FS_NOOP);
+    }
+    out
 }
 
 fn default_led_companion_cmd() -> String { "~/Projects/smk37_config/pad_console.py".to_string() }
@@ -351,6 +388,7 @@ impl Default for Config {
                 dock_bottom_unit: true,
                 inst_browser_pos: None,
                 inst_browser_size: None,
+                footswitch_actions: default_footswitch_actions(),
             },
         }
     }
@@ -410,6 +448,8 @@ impl Config {
             Ok(mut config) => {
                 // Legacy root_only → note_mode read-side map (TC3).
                 for st in &mut config.ui.parts_state { st.migrate_legacy_root_only(); }
+                // Footswitch-раскладка: ровно 4 валидных имени.
+                normalize_footswitch_actions(&mut config.ui.footswitch_actions);
                 config
             }
             Err(e) => {
@@ -515,5 +555,49 @@ mod tests {
         let saved = serde_json::to_string(&st).expect("serialize");
         assert!(!saved.contains("root_only"), "legacy field must not be written: {saved}");
         assert!(saved.contains(r#""note_mode":1"#), "Bass mode must persist: {saved}");
+    }
+
+    #[test]
+    fn footswitch_actions_custom_config_maps_to_ids() {
+        // Кастомный config → после init RT-копия движка = кастом
+        // (строки → FS_*-id той же длины 4).
+        let json = r#"{
+            "audio": { "backend": "JACK", "sample_rate": 48000, "buffer_size": 256 },
+            "midi": { "port_names": [] },
+            "ui": {
+                "window_width": 1280.0, "window_height": 800.0,
+                "footswitch_actions": ["Mute", "Rec", "Tap Tempo", "Oct Up"]
+            }
+        }"#;
+        let cfg: Config = serde_json::from_str(json).expect("custom config must parse");
+        assert_eq!(
+            footswitch_action_ids(&cfg.ui),
+            [crate::synth::FS_MUTE, crate::synth::FS_REC, crate::synth::FS_TAP_TEMPO, crate::synth::FS_OCT_UP],
+            "custom layout must map to engine ids"
+        );
+        // Негатив: короткий список пэдится «Off», длинный срезается,
+        // неизвестное имя → Off (config не валится).
+        let bad: Config = serde_json::from_str(
+            r#"{"audio": {"backend":"JACK","sample_rate":48000,"buffer_size":256},
+                "midi": {"port_names": []},
+                "ui": {"window_width": 1.0, "window_height": 1.0,
+                       "footswitch_actions": ["Rec", "Nonsense"]}}"#,
+        ).expect("short/unknown list must not fail the whole config");
+        let mut acts = bad.ui.footswitch_actions.clone();
+        normalize_footswitch_actions(&mut acts);
+        assert_eq!(acts, vec!["Rec", "Off", "Off", "Off"]);
+        let mut long = ["Rec"; 6].iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        normalize_footswitch_actions(&mut long);
+        assert_eq!(long.len(), 4);
+        // Дефолт (поле отсутствует) = Rec/Tap/OctDown/OctUp.
+        let no_field: Config = serde_json::from_str(
+            r#"{"audio": {"backend":"JACK","sample_rate":48000,"buffer_size":256},
+                "midi": {"port_names": []},
+                "ui": {"window_width": 1.0, "window_height": 1.0}}"#,
+        ).expect("missing footswitch_actions must default");
+        assert_eq!(
+            footswitch_action_ids(&no_field.ui),
+            [crate::synth::FS_REC, crate::synth::FS_TAP_TEMPO, crate::synth::FS_OCT_DOWN, crate::synth::FS_OCT_UP],
+        );
     }
 }

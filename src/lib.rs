@@ -154,6 +154,11 @@ pub fn run_gui(
     let midi_handle: MidiSlotMap =
         Arc::new(Mutex::new(std::mem::take(&mut c.midi_conns)));
 
+    // Стартовое применение футсвич-раскладки из config: без пуша движок
+    // молча крутит дефолты до первого касания dropdown'а.
+    let _ = c.ctrl_tx.push(synth::ControlEvent::SetFootswitchActions(
+        config::footswitch_action_ids(&c.config.ui)));
+
     let midi_handle_cb = midi_handle.clone();
     let midi_tx_cb = c.midi_tx_shared.clone();
     let note_state_cb = c.note_state.clone();
