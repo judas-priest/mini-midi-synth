@@ -710,6 +710,33 @@ impl SynthEngine {
             }
             return;
         }
+        if velocity > 0 {
+            // Re-strike resolve (live report: "random long tails"): strike-1
+            // deferred under the pedal, re-strike at t2 — pending still holds
+            // ONE entry, so pedal-up flush wrote only off(pedal-up) and
+            // strike-1 hung from on(t1) to pedal-up. The strike itself must
+            // resolve the pending off NOW: write it at the CURRENT tick
+            // (direct looper write, like a flush entry — the pedal is still
+            // down, the defer branch must NOT re-catch it) and drop the
+            // entry, so this strike's own off defers fresh. Stream:
+            // on(t1), off(t2), on(t2), off(pedal-up). Entry part = holder
+            // part; the looper's active_notes guard still applies (holder
+            // unchanged until the new on below). RT-safe: fixed-array ops.
+            if self.sustain.load(std::sync::atomic::Ordering::Relaxed)
+                && self.looper.is_capturing()
+                && self.looper_sustain_pending_len > 0
+            {
+                let pend = &self.looper_sustain_pending[..self.looper_sustain_pending_len];
+                if let Some(idx) = pend.iter().position(|(n, _)| *n == note) {
+                    let (pn, ppart) = self.looper_sustain_pending[idx];
+                    // Pending is unordered (dedup keyed by note): swap-remove.
+                    let last = self.looper_sustain_pending_len - 1;
+                    self.looper_sustain_pending[idx] = self.looper_sustain_pending[last];
+                    self.looper_sustain_pending_len = last;
+                    self.looper.record_event(pn, 0, ppart);
+                }
+            }
+        }
         self.looper.record_event(note, velocity, part);
     }
 

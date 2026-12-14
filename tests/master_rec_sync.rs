@@ -506,26 +506,34 @@ fn sustain_chord_all_deferred() {
 }
 
 /// TC6: рестирай той же ноты под педалью при уже отложенном off — TARGET:
-/// flush пишет off РОВНО ОДИН раз (второй отсекается guard'ом active_notes),
-/// позиция = pedal-UP. RED до Task 2 (сейчас пишутся оба off при key-release).
+/// рестирай сам разрешает pending: off strike-1 пишется на тике рестирая
+/// (иначе strike-1 висит от on(t1) до pedal-up — живой репорт «случайные
+/// длинные хвосты»). Итоговый стрим: on(t1), off(t2), on(t2), off(pedal-up):
+/// 2 offs — на тике рестирая (~0.0625) и в pedal-up (~0.25).
 #[test]
-fn sustain_restrike_duplicate_pending_one_flush() {
+fn sustain_restrike_resolves_pending_at_strike() {
     let mut e = engine();
     capture_at_boundary(&mut e);
     run(&mut e, steps(1)); // ~тик 6000
     e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
     let _ = e.handle_control(ControlEvent::SetSustain { on: true });
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // pending #1
-    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 }); // рестирай
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // pending #2 (дубль)
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // pending
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 }); // рестирай: off strike-1 ЗДЕСЬ
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // свежий pending
     run(&mut e, steps(3)); // pedal-UP ~тик 24000
-    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // flush: один off
+    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // flush: off strike-2
     close_one_cycle(&mut e);
     let offs = note_events(&e, 60, true);
-    assert_eq!(offs.len(), 1, "flush пишет off один раз: {:?}", offs);
+    assert_eq!(offs.len(), 2, "off(t2 рестирай) + off(pedal-up): {:?}", offs);
+    let mut pos: Vec<f32> = offs.iter().map(|(p, _)| *p).collect();
+    pos.sort_by(|a, b| a.partial_cmp(b).unwrap());
     assert!(
-        offs[0].0 > 0.2 && offs[0].0 < 0.31,
-        "единственный off в pedal-up (~0.25): {}", offs[0].0
+        pos[0] > 0.03 && pos[0] < 0.12,
+        "off strike-1 на тике рестирая (~0.0625): {}", pos[0]
+    );
+    assert!(
+        pos[1] > 0.2 && pos[1] < 0.31,
+        "off strike-2 в pedal-up (~0.25): {}", pos[1]
     );
 }
 
