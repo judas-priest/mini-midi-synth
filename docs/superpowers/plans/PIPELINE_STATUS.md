@@ -10,17 +10,17 @@ looper-sustain-capture).
 
 | # | План | Статус | Ветка | PR |
 |---|------|--------|-------|----|
-| 11 | looper-sustain-capture | DONE (PR #107, не смержен) | fix/looper-sustain-capture | #107 |
-| 1 | scene-lfo-envelope | DONE (PR #108, не смержен) | fix/scene-lfo-envelope | #108 |
-| 2 | golden-hermeticity | DONE (PR #109, не смержен) | test/golden-hermeticity | #109 |
-| 3 | sf2-data-small-fixes | DONE (PR #110, не смержен) | fix/sf2-data-small | #110 |
-| 7 | per-sample-exp-powf | DONE (PR #111, не смержен) | perf/exp-powf-hoists | #111 |
-| 6 | gui-io-worker | DONE (PR #112, не смержен) | fix/gui-io-worker | #112 |
-| 4 | rhythm-low-batch | DONE (PR #113, не смержен) | fix/rhythm-low-batch | #113 |
-| 8 | tick-block-extract | DONE (PR #114, не смержен) | refactor/tick-block-extract | #114 |
-| 10 | params-split | DONE (PR #115, не смержен) | refactor/params-split | #115 |
-| 9 | app-substructs | DONE (PR #116, не смержен) | refactor/app-substructs | #116 |
-| 5 | rt-allocations | pending | — | — |
+| 11 | looper-sustain-capture | MERGED (PR #107) | fix/looper-sustain-capture | #107 |
+| 1 | scene-lfo-envelope | MERGED (PR #108) | fix/scene-lfo-envelope | #108 |
+| 2 | golden-hermeticity | MERGED (PR #109) | test/golden-hermeticity | #109 |
+| 3 | sf2-data-small-fixes | MERGED (PR #110) | fix/sf2-data-small | #110 |
+| 7 | per-sample-exp-powf | MERGED (PR #111) | perf/exp-powf-hoists | #111 |
+| 6 | gui-io-worker | MERGED (PR #112) | fix/gui-io-worker | #112 |
+| 4 | rhythm-low-batch | MERGED (PR #113) | fix/rhythm-low-batch | #113 |
+| 8 | tick-block-extract | MERGED (PR #114) | refactor/tick-block-extract | #114 |
+| 10 | params-split | MERGED (PR #115) | refactor/params-split | #115 |
+| 9 | app-substructs | MERGED (PR #116) | refactor/app-substructs | #116 |
+| 5 | rt-allocations | in_progress | fix/rt-allocations | — |
 
 ## Журнал
 - 2026-11-09: конвейер запущен; план 11 начат (Task 1 — characterization).
