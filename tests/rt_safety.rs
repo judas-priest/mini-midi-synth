@@ -285,6 +285,7 @@ fn note_on_guarded_for_every_oscillator_family() {
 // reproducing is one `red_family_cycle(<type>)` away (a forbidden DEALLOC of
 // N bytes is reported by the guard as "memory allocation of N bytes failed").
 
+#[allow(dead_code)] // harness kept for future REDs (pins removed 2026-11-08)
 fn red_family_cycle(osc_type: f32) {
     let patch = init_patch_with(&[("osc_type", osc_type)]);
     let mut engine = SynthEngine::new(SR);
