@@ -95,10 +95,12 @@ impl LooperState {
 #[derive(Clone, Copy, Default)]
 struct LoopEvent {
     tick: u32,      // sample offset from loop start
-    note: u8,       // MIDI note 0-127
-    velocity: u8,   // 0 = note-off, 1-127 = note-on
+    note: u8,       // MIDI note 0-127; 64 for sustain events (the CC number)
+    velocity: u8,   // 0 = note-off, 1-127 = note-on; 1/0 = pedal down/up
     layer_id: u8,   // overdub layer (for undo)
-    part_id: u8,    // which synth part this was recorded on
+    /// Which synth part this was recorded on. 255 = NOT a note event but a
+    /// sustain-pedal event (see record_sustain); parts are 0..MAX_LOOP_PARTS.
+    part_id: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -172,6 +174,13 @@ pub struct MidiLooper {
     // Track which layer produced each active note (for mute note-off)
     active_note_layers: [u8; 128],
     needs_note_offs: bool,  // true when stop() was called with active notes
+    /// Last replayed pedal state (tick() replay path). Lets stop() detect a
+    /// pedal left DOWN by the loop (see needs_sustain_off).
+    replay_sustain_on: bool,
+    /// true when stop() interrupted the loop with the replayed pedal down:
+    /// the next Idle tick flushes (64, 0, 255) so the shared sustain does not
+    /// stay stuck ON (notes would hang after key release).
+    needs_sustain_off: bool,
     recording_start_tick: u64, // global tick when recording started
     global_tick: u64,
     // Per-layer mute/solo
@@ -213,6 +222,8 @@ impl MidiLooper {
             active_notes: [255; 128],
             active_note_layers: [0; 128],
             needs_note_offs: false,
+            replay_sustain_on: false,
+            needs_sustain_off: false,
             recording_start_tick: 0,
             global_tick: 0,
             layer_mute: [false; 256],
@@ -405,6 +416,16 @@ impl MidiLooper {
 
     fn stop(&mut self) {
         self.state = LooperState::Idle;
+        // Transport stop with the REPLAYED pedal down: flush pedal-off on
+        // the next tick — nothing else emits (64, 0, 255), so the shared
+        // sustain would stay stuck ON and held notes would hang (review of
+        // cc6d7d2). Cosmetic cost accepted (DAW-canonical): if the physical
+        // pedal is genuinely down at stop, apply_sustain(false) desyncs the
+        // atom until the next press edge re-syncs it.
+        if self.replay_sustain_on {
+            self.needs_sustain_off = true;
+            self.replay_sustain_on = false;
+        }
         // Signal tick() to emit note-offs for any still-active notes
         if self.active_notes.iter().any(|&a| a != 255) {
             self.needs_note_offs = true;
@@ -443,6 +464,8 @@ impl MidiLooper {
         self.active_notes = [255; 128];
         self.active_note_layers = [0; 128];
         self.needs_note_offs = false;
+        self.replay_sustain_on = false;
+        self.needs_sustain_off = false;
         self.layer_mute = [false; 256];
         self.solo_layer = None;
         self.part_mutes = [false; MAX_LOOP_PARTS];
@@ -462,6 +485,8 @@ impl MidiLooper {
         self.playback_tick = 0;
         self.playback_cursor = 0;
         self.needs_note_offs = false;
+        self.replay_sustain_on = false;
+        self.needs_sustain_off = false;
         self.active_notes = [255; 128];
         self.active_note_layers = [0; 128];
         self.loop_length_ticks = loop_length_ticks;
@@ -569,6 +594,17 @@ impl MidiLooper {
         !self.part_mutes.get(part_id as usize).copied().unwrap_or(false)
     }
 
+    /// True while note events are being recorded (Recording/Overdubbing).
+    pub fn is_capturing(&self) -> bool {
+        matches!(self.state, LooperState::Recording | LooperState::Overdubbing)
+    }
+
+    /// Part currently holding `note` (255 = none): the last part whose
+    /// note-on was actually recorded.
+    pub fn note_holder(&self, note: usize) -> u8 {
+        self.active_notes[note.min(127)]
+    }
+
     /// Record a MIDI event. Called from audio thread when a note event arrives.
     /// `part` is the synth part index that was active when this note was played.
     pub fn record_event(&mut self, note: u8, velocity: u8, part: u8) {
@@ -592,18 +628,54 @@ impl MidiLooper {
 
         let raw_tick = self.playback_tick;
         let tick = self.quantize_tick(raw_tick);
-
-        let event = LoopEvent {
+        self.insert_event(LoopEvent {
             tick,
             note,
             velocity,
             layer_id: self.current_layer,
             part_id: part,
-        };
+        });
+    }
 
-        // Insert sorted by tick
+    /// Record a sustain-pedal change as a LOOP EVENT (DAW-canonical CC64 lane;
+    /// user decision 2026-12-04: note-offs stay at key release — the pedal
+    /// itself is what gets recorded). Both press and release are recorded, so
+    /// replay reproduces the pedal presses and replayed notes sustain exactly
+    /// as played. Stored with part_id = 255 (sentinel "not a note"): replay
+    /// hands it to the engine as (64, on, 255) and the engine applies it to
+    /// the SHARED global sustain — accepted trade-off, same as a DAW playing
+    /// back a CC64 lane. RT-safe: fixed-array insert, no allocs; a full
+    /// event buffer drops the event (same overflow policy as record_event).
+    /// No-op outside Recording/Overdubbing.
+    pub fn record_sustain(&mut self, on: bool) {
+        if self.state != LooperState::Recording && self.state != LooperState::Overdubbing {
+            return;
+        }
+        if self.len >= MAX_LOOP_EVENTS as u16 { return; }
+        self.insert_event(LoopEvent {
+            tick: self.quantize_tick(self.playback_tick),
+            note: 64,    // CC64 marker; never a key (part_id 255 marks the event)
+            velocity: on as u8,
+            layer_id: self.current_layer,
+            part_id: 255,
+        });
+    }
+
+    /// Sorted-by-tick insert of a prepared event + display refresh. Shared by
+    /// record_event and record_sustain. Caller checks the capture state and
+    /// capacity. RT-safe: fixed array, copy_within, no allocs.
+    ///
+    /// Equal-tick events keep RECORDING ORDER (partition_point on `<=`):
+    /// with `<` a same-tick insert lands BEFORE its siblings and the replay
+    /// fires them reversed — a note-off recorded after its note-on (same
+    /// tick) would replay FIRST, the on would leave keys_down stuck true and
+    /// the replayed pedal-up would skip that voice in release_pedal_held
+    /// (voice hangs past the pedal-up tick; user live report 2026-12-14).
+    fn insert_event(&mut self, event: LoopEvent) {
+        let tick = event.tick;
+        // Insert sorted by tick, stable within a tick (recording order kept)
         let pos = self.events[..self.len as usize]
-            .partition_point(|e| e.tick < tick);
+            .partition_point(|e| e.tick <= tick);
         let len = self.len as usize;
         // Shift right
         if pos < len {
@@ -639,6 +711,15 @@ impl MidiLooper {
                     }
                 }
                 self.needs_note_offs = false;
+            }
+            // Flush a sustain left ON by the interrupted replay (stop()).
+            // Goes out on the pedal lane (note 64, part 255) — the engine's
+            // sentinel branch routes it to apply_sustain(false).
+            if self.needs_sustain_off {
+                if let Some(slot) = out.iter_mut().find(|e| e.2 == 255) {
+                    *slot = (64, 0, 255);
+                    self.needs_sustain_off = false;
+                }
             }
             self.update_atoms();
             return out;
@@ -681,6 +762,18 @@ impl MidiLooper {
             self.playback_cursor += 1;
 
             if !self.is_layer_audible(e.layer_id) { continue; }
+            // Sustain-pedal lane (record_sustain): fires as (64, on, 255) for
+            // the engine to apply to the global sustain. Must NOT touch
+            // active_notes — note=64 is the CC number, not a held key, and a
+            // real note-64 holder would be clobbered (boundary note-offs and
+            // mute flush would go wrong).
+            if e.part_id == 255 {
+                // Track the last replayed pedal state for stop()'s flush.
+                self.replay_sustain_on = e.velocity > 0;
+                out[count] = (e.note, e.velocity, e.part_id);
+                count += 1;
+                continue;
+            }
             // Part mute filter: skips note-ons AND their note-offs (a muted
             // part never sounds, so its offs are redundant); a part muted
             // mid-note got its sounding notes flushed by set_part_mute.

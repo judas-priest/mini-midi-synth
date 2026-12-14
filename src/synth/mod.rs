@@ -305,6 +305,14 @@ impl SynthEngine {
         self.sampler.voices_in_release()
     }
 
+    /// Тест-аксессор: звучащие (активные, ещё не в release) DSP-голоса всех
+    /// включённых партов. НЕ для RT-пути.
+    pub fn dsp_sounding_voices(&self) -> usize {
+        self.parts.iter().filter(|p| p.enabled)
+            .map(|p| p.voices.iter().filter(|v| v.active && !v.is_releasing()).count())
+            .sum()
+    }
+
     pub fn new(sample_rate: f32) -> Self {
         // All 8 parts pre-allocated; only part 0 enabled by default
         let mut parts: Vec<Part> = (0..MAX_PARTS).map(|_| Part::new(sample_rate)).collect();
@@ -459,13 +467,25 @@ impl SynthEngine {
     }
 
     /// Apply sustain pedal state (CC64 from pedal/fader, or GUI toggle).
-    /// On release, voices whose key is STILL HELD (`keys_down`) keep sounding —
-    /// their own key-off will release them. Voices held by the pedal only
-    /// (`sustained_notes`) and stale mono/latch entries are released/cleared;
-    /// stale flags from a patch switch while the pedal was down would otherwise
-    /// leave notes ringing forever.
+    /// DAW-canonical sustain recording (user decision 2026-12-04): the change
+    /// itself goes into the loop as a pedal event (`record_sustain`) while a
+    /// capture is running — note-offs are always recorded at key release, the
+    /// pedal is replayed instead of deferring offs. Recorded on state EDGES
+    /// only (a pedal resending CC64=0 while up must not spam the lane).
     fn set_sustain(&mut self, value: u8) {
         let on = value >= 64;
+        if on != self.sustain.load(std::sync::atomic::Ordering::Relaxed) {
+            self.looper.record_sustain(on);
+        }
+        self.apply_sustain(on);
+    }
+
+    /// Pushes a sustain-pedal state to the shared atom and every part.
+    /// Used by `set_sustain` (live input) and by the looper replay path
+    /// (replayed pedal events) — the latter must NOT go through set_sustain,
+    /// or replaying during Overdubbing would re-record the event into the
+    /// new layer (doubling it on every pass).
+    fn apply_sustain(&mut self, on: bool) {
         self.sustain.store(on, std::sync::atomic::Ordering::Relaxed);
         let sr = self.sustain_release;
         for (i, part) in self.parts.iter_mut().enumerate() {
@@ -669,6 +689,10 @@ impl SynthEngine {
     /// sounding part is recorded — the note dispatch loop tags each event
     /// with its own part id; in Part source only the active part is
     /// recorded. RT-safe: one atomic load + branch.
+    ///
+    /// Sustain (user decision 2026-12-04): no defer — note-offs are always
+    /// recorded AT KEY RELEASE; the pedal itself is captured as loop events
+    /// (see set_sustain / looper::record_sustain) and replayed.
     #[inline]
     fn record_for_looper(&mut self, note: u8, velocity: u8, part: u8) {
         if !self.looper_source_mix
@@ -1802,7 +1826,9 @@ impl SynthEngine {
     fn hc_looper_transport(&mut self, event: ControlEvent) -> Option<ControlEvent> {
         match event {
             ControlEvent::LooperRecord => { self.looper.start_record(); }
-            ControlEvent::LooperStopRecord => { self.looper.stop_record(); }
+            ControlEvent::LooperStopRecord => {
+                self.looper.stop_record();
+            }
             ControlEvent::LooperTogglePlay => { self.looper.toggle_play(); }
             ControlEvent::LooperUndo => { self.looper.undo(); }
             ControlEvent::LooperClear => { self.looper.clear(); }
@@ -2480,6 +2506,17 @@ impl SynthEngine {
             let looper_events = self.looper.tick();
             for &(note, vel, part_id) in &looper_events {
                 if note == 0 && vel == 0 && part_id == 255 { break; }
+                // Replayed sustain-pedal event (looper::record_sustain, part
+                // sentinel 255): apply to the SHARED global sustain, same as
+                // the CC64 handler — accepted trade-off (user decision
+                // 2026-12-04): a replayed pedal presses the pedal for every
+                // part, like a DAW playing back a CC64 lane. Goes through
+                // apply_sustain, NOT set_sustain: during Overdubbing the
+                // replay must not re-record the event into the new layer.
+                if part_id == 255 {
+                    self.apply_sustain(vel > 0);
+                    continue;
+                }
                 let pi = part_id as usize;
                 if self.parts.get(pi).map(|p| !p.enabled).unwrap_or(true) { continue; }
                 if self.parts[pi].note_mode != NOTE_MODE_POLY {
