@@ -252,7 +252,7 @@ fn note_on_guarded_for_every_oscillator_family() {
         (6.0, "KarplusStrong"),
         (7.0, "Organ"),
         (8.0, "FmPiano"),
-        // 9.0 CommutedPiano — KNOWN RED, see commuted_piano_note_on_allocates
+        (9.0, "CommutedPiano"),
         // 10.0 BandedWG     — KNOWN RED, see banded_wg_note_on_allocates
         (11.0, "AdditivePiano"), (12.0, "DrumSynth"),
         (13.0, "BassGuitar"),
@@ -297,12 +297,6 @@ fn red_family_cycle(osc_type: f32) {
     drop(spent);
     let _ = engine.handle_control(ControlEvent::SetPartEnabled { part: 0, enabled: true });
     guarded_note_cycle(&mut engine);
-}
-
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): CommutedPiano note-on clobbers pool slots a+b (oscillator.rs:468/490-492, init_commuted_piano:738) — 2x 28000 B freed inside the guard. TODO(S1): fix pool semantics, then un-ignore and re-add (9.0) to FAMILIES."]
-fn commuted_piano_note_on_allocates() {
-    red_family_cycle(9.0);
 }
 
 #[test]
