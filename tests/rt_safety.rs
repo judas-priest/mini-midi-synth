@@ -253,7 +253,7 @@ fn note_on_guarded_for_every_oscillator_family() {
         (7.0, "Organ"),
         (8.0, "FmPiano"),
         (9.0, "CommutedPiano"),
-        // 10.0 BandedWG     — KNOWN RED, see banded_wg_note_on_allocates
+        (10.0, "BandedWG"),
         (11.0, "AdditivePiano"), (12.0, "DrumSynth"),
         (13.0, "BassGuitar"),
         (14.0, "BowedString"),
@@ -297,12 +297,6 @@ fn red_family_cycle(osc_type: f32) {
     drop(spent);
     let _ = engine.handle_control(ControlEvent::SetPartEnabled { part: 0, enabled: true });
     guarded_note_cycle(&mut engine);
-}
-
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): BandedWG note-on clobbers pool slots a..d (oscillator.rs:468/494-499, init_banded_wg:905) — up to 4x 28000 B freed inside the guard. TODO(S1): fix pool semantics, then un-ignore and re-add (10.0) to FAMILIES."]
-fn banded_wg_note_on_allocates() {
-    red_family_cycle(10.0);
 }
 
 /// Drum undo/redo round-trip (TC-DRUM, plan 2026-11-08-rt-allocations Task 1):
