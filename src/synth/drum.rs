@@ -739,11 +739,27 @@ pub struct StepSequencer {
     pub swing: f32, // 0.0 = straight, 0.66 = triplet feel
     pub current_step: u8,
     phase_acc: f64, // fractional sample accumulator
-    undo_snapshot: Option<Box<[DrumPattern; MAX_PATTERNS]>>,
+    /// Pre-allocated undo snapshot buffer. The old design Option<Box<..>>-ed a
+    /// fresh snapshot on every destructive op (Box::new on the audio thread)
+    /// and dropped the redo box inside cancel_redo (free on the audio thread).
+    /// Now the buffers are created ONLY here in new() (non-RT) and undo/redo
+    /// are plain array swaps; `*_used` gates whether the buffer holds a
+    /// meaningful snapshot.
+    undo_buf: Box<[DrumPattern; MAX_PATTERNS]>,
+    /// True when undo_buf holds a snapshot (old `undo_snapshot.is_some()`).
+    undo_used: bool,
     /// Shared atom so the GUI thread can check undo availability without
     /// touching the (potentially mid-mutation) sequencer itself.
     undo_atom: Arc<AtomicBool>,
-    redo_snapshot: Option<Box<[DrumPattern; MAX_PATTERNS]>>,
+    /// Pre-allocated redo snapshot buffer — see undo_buf.
+    redo_buf: Box<[DrumPattern; MAX_PATTERNS]>,
+    /// True when redo_buf holds a snapshot (old `redo_snapshot.is_some()`).
+    redo_used: bool,
+    /// Pre-allocated GUI sync boxes (created ONLY in the constructor, on a
+    /// non-RT thread): undo()/redo() fill one and ship it to the GUI via
+    /// ParamFeedback::DrumPatternsSync; the GUI returns it through
+    /// ControlEvent::DrumPatternsSyncReturn and it is stored back here.
+    sync_pool: [Option<Box<[DrumPattern; MAX_PATTERNS]>>; 2],
     /// Shared flag for the GUI LED (pad 32 white when armed).
     redo_atom: Arc<AtomicBool>,
     /// Quantized switch (#32 Phase 5): pattern queued by the GUI, applied at
@@ -771,9 +787,15 @@ impl StepSequencer {
             swing: 0.0,
             current_step: 0,
             phase_acc: 0.0,
-            undo_snapshot: None,
+            undo_buf: Box::new([DrumPattern::default(); MAX_PATTERNS]),
+            undo_used: false,
             undo_atom: Arc::new(AtomicBool::new(false)),
-            redo_snapshot: None,
+            redo_buf: Box::new([DrumPattern::default(); MAX_PATTERNS]),
+            redo_used: false,
+            sync_pool: [
+                Some(Box::new([DrumPattern::default(); MAX_PATTERNS])),
+                Some(Box::new([DrumPattern::default(); MAX_PATTERNS])),
+            ],
             redo_atom: Arc::new(AtomicBool::new(false)),
             pending_pattern: NO_PATTERN,
             chain_mask: 0,
@@ -852,19 +874,25 @@ impl StepSequencer {
     }
 
     fn sync_undo_atom(&self) {
-        self.undo_atom.store(self.undo_snapshot.is_some(), Ordering::Relaxed);
+        self.undo_atom.store(self.undo_used, Ordering::Relaxed);
     }
 
-    /// Redo the last undone destructive op (single level, same Box pattern as
-    /// undo_snapshot). undo() pushes the pre-restore state here; redo() swaps
-    /// it back and re-arms undo.
+    /// Redo the last undone destructive op (single level, same buffer pattern
+    /// as undo). undo() pushes the pre-restore state here; redo() swaps it
+    /// back and re-arms undo.
     /// Returns the RESTORED patterns (see undo()).
     pub fn redo(&mut self) -> Option<Box<[DrumPattern; 8]>> {
         let mut out = None;
-        if let Some(snapshot) = self.redo_snapshot.take() {
-            self.undo_snapshot = Some(Box::new(self.patterns));
-            self.patterns = *snapshot;
-            out = Some(snapshot);
+        if self.redo_used {
+            // Swap in the redo payload; redo_buf now holds the pre-redo state,
+            // which becomes the undo payload (two stale-content swaps — both
+            // buffers are fully overwritten before their next use, use is
+            // gated by *_used).
+            std::mem::swap(&mut self.patterns, &mut *self.redo_buf);
+            std::mem::swap(&mut *self.redo_buf, &mut *self.undo_buf);
+            self.undo_used = true;
+            self.redo_used = false;
+            out = self.take_sync_box();
         }
         self.sync_undo_atom();
         self.sync_redo_atom();
@@ -873,13 +901,44 @@ impl StepSequencer {
 
     /// A new destructive op invalidates redo: the saved state is stale and
     /// redoing it would resurrect patterns the user has since replaced.
+    /// Flag clear only — the box must NOT be dropped here (audio thread).
     pub fn cancel_redo(&mut self) {
-        self.redo_snapshot = None;
+        self.redo_used = false;
         self.sync_redo_atom();
     }
 
     fn sync_redo_atom(&self) {
-        self.redo_atom.store(self.redo_snapshot.is_some(), Ordering::Relaxed);
+        self.redo_atom.store(self.redo_used, Ordering::Relaxed);
+    }
+
+    /// Refill a free sync slot. Audio-thread path (DrumPatternsSyncReturn
+    /// handler): store-only, no heap operations. Returns Err(box) when both
+    /// slots are occupied (protocol imbalance — must not happen: at most two
+    /// boxes can be in flight); the caller must then hand the box to the
+    /// trash queue instead of dropping it on the audio thread.
+    pub fn return_sync_box(&mut self, b: Box<[DrumPattern; MAX_PATTERNS]>) -> Result<(), Box<[DrumPattern; MAX_PATTERNS]>> {
+        for slot in &mut self.sync_pool {
+            if slot.is_none() {
+                *slot = Some(b);
+                return Ok(());
+            }
+        }
+        Err(b)
+    }
+
+    /// Take a free sync box and fill it with the current patterns. Best-effort
+    /// GUI sync — if both boxes are still in flight the sync is skipped and
+    /// counted (metrics), the GUI mirror goes stale until the next successful
+    /// one. Never allocates.
+    fn take_sync_box(&mut self) -> Option<Box<[DrumPattern; MAX_PATTERNS]>> {
+        for slot in &mut self.sync_pool {
+            if let Some(mut b) = slot.take() {
+                *b = self.patterns;
+                return Some(b);
+            }
+        }
+        crate::metrics::METRICS.note_drum_sync_drop();
+        None
     }
 
     pub fn redo_atom(&self) -> Arc<AtomicBool> {
@@ -893,23 +952,28 @@ impl StepSequencer {
     /// Clear all steps in the current pattern.
     pub fn clear_pattern(&mut self) {
         self.cancel_redo();
-        self.undo_snapshot = Some(Box::new(self.patterns));
+        *self.undo_buf = self.patterns;
+        self.undo_used = true;
         let pat = &mut self.patterns[self.current_pattern as usize];
         pat.steps = [[StepData::default(); MAX_STEPS]; NUM_DRUM_SLOTS];
         self.sync_undo_atom();
     }
 
     /// Undo last clear or restore pre-recording state. The pre-restore state
-    /// goes to redo_snapshot so redo() can bring it back.
-    /// Returns the RESTORED patterns (the snapshot box) so the audio thread
+    /// goes to redo_buf so redo() can bring it back.
+    /// Returns the RESTORED patterns in a pool sync box so the audio thread
     /// can push them to the GUI without allocating — the GUI mirror otherwise
     /// goes stale after an engine-side undo ("notes on screen, no sound").
     pub fn undo(&mut self) -> Option<Box<[DrumPattern; 8]>> {
         let mut out = None;
-        if let Some(snapshot) = self.undo_snapshot.take() {
-            self.redo_snapshot = Some(Box::new(self.patterns));
-            self.patterns = *snapshot;
-            out = Some(snapshot);
+        if self.undo_used {
+            // Swap in the undo payload; undo_buf now holds the pre-restore
+            // state, which becomes the redo payload.
+            std::mem::swap(&mut self.patterns, &mut *self.undo_buf);
+            std::mem::swap(&mut *self.undo_buf, &mut *self.redo_buf);
+            self.redo_used = true;
+            self.undo_used = false;
+            out = self.take_sync_box();
         }
         self.sync_undo_atom();
         self.sync_redo_atom();
@@ -919,7 +983,8 @@ impl StepSequencer {
     /// Save snapshot before destructive operation (e.g. recording start).
     pub fn save_snapshot(&mut self) {
         self.cancel_redo();
-        self.undo_snapshot = Some(Box::new(self.patterns));
+        *self.undo_buf = self.patterns;
+        self.undo_used = true;
         self.sync_undo_atom();
     }
 

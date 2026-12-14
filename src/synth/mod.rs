@@ -1302,6 +1302,7 @@ impl SynthEngine {
             | ControlEvent::DrumSeqClear
             | ControlEvent::DrumSeqUndo
             | ControlEvent::DrumSeqRedo
+            | ControlEvent::DrumPatternsSyncReturn { .. }
             | ControlEvent::DrumLoadKit { .. }
             | ControlEvent::DrumSetFixedVelocity { .. }
             | ControlEvent::DrumSetMetronome { .. }
@@ -1778,6 +1779,15 @@ impl SynthEngine {
                     if let Some(ref mut tx) = self.feedback_tx {
                         let _ = tx.push(ParamFeedback::DrumPatternsSync { patterns: restored });
                     }
+                }
+            }
+            ControlEvent::DrumPatternsSyncReturn { patterns } => {
+                // Box owns heap memory, but it is NOT freed here: it goes back
+                // into the sequencer's sync-box pool (store-only, RT-safe).
+                // Only a protocol imbalance (both slots full — must not
+                // happen) hands it back for trash-side disposal.
+                if let Err(patterns) = self.drum_engine.sequencer.return_sync_box(patterns) {
+                    return Some(ControlEvent::DrumPatternsSyncReturn { patterns });
                 }
             }
             ControlEvent::DrumLoadKit { patterns, params, bpm, swing, volume } => {

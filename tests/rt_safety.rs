@@ -348,6 +348,76 @@ fn twist_note_on_allocates() {
     red_family_cycle(29.0);
 }
 
+/// Drum undo/redo round-trip (TC-DRUM, plan 2026-11-08-rt-allocations Task 1):
+/// snapshot → edit → undo → redo → cancel_redo must not allocate OR free on
+/// the audio thread. The old design Box::new-ed snapshots on every destructive
+/// op (save_snapshot / clear_pattern / undo→redo promotion) and dropped the
+/// redo box inside cancel_redo — all four sites lived inside the guard. The
+/// fix pre-allocates undo/redo/sync buffers in StepSequencer::new and returns
+/// the sync box to the engine via ControlEvent::DrumPatternsSyncReturn, the
+/// same "boxes travel back" contract as DrumLoadKit.
+#[test]
+fn drum_undo_redo_cycle_does_not_allocate() {
+    use mini_midi_synth::synth::ParamFeedback;
+
+    let mut engine = SynthEngine::new(SR);
+    let (fb_tx, mut fb_rx) = rtrb::RingBuffer::<ParamFeedback>::new(16);
+    engine.set_feedback_tx(fb_tx);
+    let (trash_tx, mut trash_rx) = mini_midi_synth::trash::channel();
+    engine.set_trash_tx(trash_tx);
+
+    assert_no_alloc(|| {
+        // snapshot (save_snapshot inside DrumSeqRecord)
+        let _ = engine.handle_control(ControlEvent::DrumSeqRecord { recording: true });
+        engine.handle_event(MidiEvent::NoteOn { channel: 9, note: 38, velocity: 100 }); // edit (recorded hit)
+        let _ = engine.handle_control(ControlEvent::DrumSeqRecord { recording: false });
+        // undo → redo sync box out; redo re-arms undo; undo again re-arms redo
+        let _ = engine.handle_control(ControlEvent::DrumSeqUndo);
+        let _ = engine.handle_control(ControlEvent::DrumSeqRedo);
+        let _ = engine.handle_control(ControlEvent::DrumSeqUndo);
+        // cancel_redo with an ARMED redo (today: drops the redo Box on RT)
+        let _ = engine.handle_control(ControlEvent::DrumSeqRecord { recording: true });
+        let _ = engine.handle_control(ControlEvent::DrumSeqRecord { recording: false });
+        // clear_pattern = cancel_redo + snapshot, both previously Box::new sites
+        let _ = engine.handle_control(ControlEvent::DrumSeqClear);
+        // fresh cycle: undo → redo
+        let _ = engine.handle_control(ControlEvent::DrumSeqUndo);
+        let _ = engine.handle_control(ControlEvent::DrumSeqRedo);
+    });
+
+    // GUI side: drain the sync boxes OUTSIDE the guard and return them, the
+    // way settings.rs drain_feedback does — the pool must refill for the next
+    // undo/redo (recycle round-trip).
+    let mut returned = 0;
+    while let Ok(fb) = fb_rx.pop() {
+        if let ParamFeedback::DrumPatternsSync { patterns } = fb {
+            let _ = engine.handle_control(ControlEvent::DrumPatternsSyncReturn { patterns });
+            returned += 1;
+        }
+    }
+    // Exactly 2: the pool has two boxes, both went out during the guard; the
+    // later syncs in the same batch hit the documented best-effort skip path
+    // (None + metrics counter — still allocation-free).
+    assert_eq!(returned, 2, "pool capacity: both sync boxes in flight");
+
+    // A second guarded round-trip AFTER the return proves the pool recycled:
+    // without the boxes back, undo would silently skip the GUI sync (None +
+    // metrics) — that path is allocation-free too, but the round-trip must be.
+    assert_no_alloc(|| {
+        let _ = engine.handle_control(ControlEvent::DrumSeqUndo);
+        let _ = engine.handle_control(ControlEvent::DrumSeqRedo);
+    });
+    let mut returned2 = 0;
+    while let Ok(fb) = fb_rx.pop() {
+        if let ParamFeedback::DrumPatternsSync { patterns } = fb {
+            let _ = engine.handle_control(ControlEvent::DrumPatternsSyncReturn { patterns });
+            returned2 += 1;
+        }
+    }
+    assert_eq!(returned2, 2, "recycle round-trip: both boxes came back and were re-issued");
+    assert_eq!(trash_rx.drain(), 0, "no heap-owning event may leak to the trash path");
+}
+
 /// 16-slot fx_chain: slot params are read per block, slot DSP instances are
 /// preallocated — tick_block with an active chain must stay allocation-free.
 #[test]

@@ -164,6 +164,12 @@ pub enum ControlEvent {
     DrumSeqClear,
     DrumSeqUndo,
     DrumSeqRedo,
+    /// GUI returns a drum-patterns sync box it received via
+    /// ParamFeedback::DrumPatternsSync. The engine stores it back into its
+    /// sync-box pool (store-only, no heap ops on the audio thread). If the
+    /// pool is somehow full (protocol imbalance — must not happen), the
+    /// handler hands the box back for trash-side disposal instead of freeing.
+    DrumPatternsSyncReturn { patterns: Box<[DrumPattern; 8]> },
     DrumLoadKit { patterns: Box<[DrumPattern; 8]>, params: Box<[DrumSlotParams; NUM_DRUM_SLOTS]>, bpm: f32, swing: f32, volume: f32 },
     // Looper controls
     LooperRecord,
