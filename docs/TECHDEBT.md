@@ -1409,3 +1409,18 @@ PR #117-ветка (fix/looper-sustain-capture, HEAD 23d43ab, PR #107 не см�
   старте восстанавливается.
 - #118: аккорд у низа/верха сплита в Root — бас на одной ноте.
 - Latch (#117, уже в сборке): аккорд, неровное отпускание — бас не прыгает.
+
+## 30. PR #16 (ui-standardization) — остатки: width-token unification не влита (2026-12-04 проверено)
+PR #16 = 53 коммита, 28 файлов — весь октябрьский спринт. Почти всё уже в
+master по частям (browser modal, perf row, split button, id_salt ×83).
+НЕ влито и может быть интересно КУСКАМИ:
+- ff73ec3 «gui geometry through theme tokens» (значения 1:1): токены
+  TEXT_W_NAME/COMBO_W_MD/BUTTON_W_NAME/PART_LIST_RESERVE живут ТОЛЬКО в
+  ветке ui-standardization — master их не имеет, хардкод 280/110/120/170
+  остался в layers/drums/keyboard/macros. При следующей UI-проходке взять
+  ff73ec3 как референс (1:1 замена на токены), перереносить руками —
+  база разъехалась (5 недель, gui переписан субструктами/params-split).
+- ae3cad3 (id_salt на ScrollArea) — уже в master по частям.
+- 552f038 (docs) — мусор.
+Браузерные константы BROWSER_* в theme.rs сделаны отдельно (SSOT-канон
+продолжен). Ветка: origin/ui-standardization.
