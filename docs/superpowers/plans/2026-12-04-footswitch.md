@@ -288,8 +288,6 @@ footswitch_tap_tempo()), тест из Task 2 Step 1 (CC81/bpm — перено�
   (split_at_mut — borrow-splitter Part/SamplerEngine; РЕШЕНИЕ ПРИ
   ИМПЛЕМЕНТАЦИИ: если split_at_mut неудобен — временный RefCell/прямой вызов
   без Part-метода, главное — RT-безопасно и без дубля логики.)
-
-```
 - [ ] Step 4: gates: clippy; cargo test; rt_safety; golden_fx.
 - [ ] Step 5: коммит `feat: CC84 — fs-mute with natural decay on active part (footswitch combo C+D)`.
 
