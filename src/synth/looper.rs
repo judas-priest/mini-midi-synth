@@ -628,7 +628,6 @@ impl MidiLooper {
 
         let raw_tick = self.playback_tick;
         let tick = self.quantize_tick(raw_tick);
-
         self.insert_event(LoopEvent {
             tick,
             note,
@@ -665,11 +664,18 @@ impl MidiLooper {
     /// Sorted-by-tick insert of a prepared event + display refresh. Shared by
     /// record_event and record_sustain. Caller checks the capture state and
     /// capacity. RT-safe: fixed array, copy_within, no allocs.
+    ///
+    /// Equal-tick events keep RECORDING ORDER (partition_point on `<=`):
+    /// with `<` a same-tick insert lands BEFORE its siblings and the replay
+    /// fires them reversed — a note-off recorded after its note-on (same
+    /// tick) would replay FIRST, the on would leave keys_down stuck true and
+    /// the replayed pedal-up would skip that voice in release_pedal_held
+    /// (voice hangs past the pedal-up tick; user live report 2026-12-14).
     fn insert_event(&mut self, event: LoopEvent) {
         let tick = event.tick;
-        // Insert sorted by tick
+        // Insert sorted by tick, stable within a tick (recording order kept)
         let pos = self.events[..self.len as usize]
-            .partition_point(|e| e.tick < tick);
+            .partition_point(|e| e.tick <= tick);
         let len = self.len as usize;
         // Shift right
         if pos < len {

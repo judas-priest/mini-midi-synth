@@ -43,6 +43,24 @@ fn run(e: &mut SynthEngine, blocks: usize) {
 /// 6000/64 = 93.75 -> 94.
 fn steps(blocks: usize) -> usize { blocks * 94 }
 
+const SILENCE: f32 = 1e-3;
+
+/// Peak amplitude over `blocks` blocks (sustain_audit canon).
+fn render_peak(e: &mut SynthEngine, blocks: usize) -> f32 {
+    let mut l = [0.0f32; BLOCK];
+    let mut r = [0.0f32; BLOCK];
+    let mut peak = 0.0f32;
+    for _ in 0..blocks {
+        l.fill(0.0);
+        r.fill(0.0);
+        e.tick_block(&mut l, &mut r);
+        for i in 0..BLOCK {
+            peak = peak.max(l[i].abs()).max(r[i].abs());
+        }
+    }
+    peak
+}
+
 #[test]
 fn tc1_start_at_boundary() {
     let mut e = engine();
@@ -472,6 +490,47 @@ fn sustain_events_recorded_and_replayed() {
     let _ = e.handle_control(ControlEvent::MasterStop); // стоп С педалью вниз
     run(&mut e, steps(1)); // следующий тик: flush (64, 0, 255)
     assert!(!sus(&e), "стоп реплея с педалью вниз отпустил sustain");
+}
+
+/// Реплей должен ФИЗИЧЕСКИ отпускать голос: после реплеенного pedal-up
+/// (up ~тик 18560) нота НЕ звучит — иначе голос висит мимо конца блока
+/// (user live report 2026-12: атом переключался, голос — нет).
+#[test]
+fn replayed_pedal_up_releases_the_voice() {
+    let mut e = engine();
+    capture_at_boundary(&mut e);
+    run(&mut e, steps(1)); // ~тик 6272
+    let _ = e.handle_control(ControlEvent::SetSustain { on: true }); // down ~6272
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // key-release: голос держит педаль
+    assert!(
+        render_peak(&mut e, 40) > SILENCE,
+        "педаль должна держать ноту после key-release"
+    );
+    run(&mut e, steps(2)); // ~тик 18560
+    let _ = e.handle_control(ControlEvent::SetSustain { on: false }); // up ~18560
+    close_one_cycle(&mut e);
+    // Детерминированный реплей с тика 0
+    let _ = e.handle_control(ControlEvent::MasterStop);
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    run(&mut e, steps(2)); // playback ~12032: down+on+off сыграны, голос под педалью
+    assert!(
+        render_peak(&mut e, 40) > SILENCE,
+        "реплей: нота должна звучать под записанной педалью"
+    );
+    assert!(e.sustain_atom().load(Ordering::Relaxed), "педаль нажата реплеем");
+    assert_eq!(
+        note_events(&e, 60, false).len(), 1,
+        "санити: ровно один on(60) в петле"
+    );
+    run(&mut e, steps(2)); // playback ~24064 > 18560: реплеенный up сыгран
+    assert!(!e.sustain_atom().load(Ordering::Relaxed), "реплей отпустил педаль");
+    // Хвост release-огибающей: голос обязан уйти в silence/release
+    run(&mut e, steps(8));
+    assert_eq!(
+        e.dsp_sounding_voices(), 0,
+        "реплеенный pedal-up НЕ отпустил голос (висит мимо T)"
+    );
 }
 
 /// Overdub-реплей НЕ перезаписывает педальные события: базовый слой реплеит

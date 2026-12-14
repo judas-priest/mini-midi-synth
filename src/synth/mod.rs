@@ -305,6 +305,14 @@ impl SynthEngine {
         self.sampler.voices_in_release()
     }
 
+    /// Тест-аксессор: звучащие (активные, ещё не в release) DSP-голоса всех
+    /// включённых партов. НЕ для RT-пути.
+    pub fn dsp_sounding_voices(&self) -> usize {
+        self.parts.iter().filter(|p| p.enabled)
+            .map(|p| p.voices.iter().filter(|v| v.active && !v.is_releasing()).count())
+            .sum()
+    }
+
     pub fn new(sample_rate: f32) -> Self {
         // All 8 parts pre-allocated; only part 0 enabled by default
         let mut parts: Vec<Part> = (0..MAX_PARTS).map(|_| Part::new(sample_rate)).collect();
