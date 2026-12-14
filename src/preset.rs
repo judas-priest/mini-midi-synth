@@ -497,6 +497,9 @@ const FACTORY_PRESETS: &[(&str, &str, &str)] = &[
     ("Saxophone", "alto_sax_v2",    include_str!("../presets/alto_sax_v2.json")),
     ("Saxophone", "tenor_sax_v2",   include_str!("../presets/tenor_sax_v2.json")),
     ("Saxophone", "bari_sax_v2",    include_str!("../presets/bari_sax_v2.json")),
+    // Demo — Scene LFO 1 Envelope waveform (AD loop, PR #108 check aid):
+    // slfo1 → filter cutoff pulse on a plain saw
+    ("Demo", "envelope_pulse", include_str!("../presets/envelope_pulse.json")),
 ];
 
 /// Return user patch directory (~/.config/mini_midi_synth/presets/).

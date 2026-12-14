@@ -280,3 +280,4 @@ Tenor Saxophone v2	b72d8b18f13f8cba
 Baritone Saxophone v2	53df37bf96392190
 Chorus Pad#2	28b29eb08d82ab68
 Golden Fixture Saw	a4f797b7a595ae11
+Envelope Pulse	0e521359c724eda1
