@@ -257,7 +257,7 @@ fn note_on_guarded_for_every_oscillator_family() {
         (11.0, "AdditivePiano"), (12.0, "DrumSynth"),
         // 13.0 BassGuitar   — KNOWN RED, see bass_guitar_note_on_allocates
         // 14.0 BowedString  — KNOWN RED, see bowed_string_note_on_allocates
-        // 15.0 Brass        — KNOWN RED, see brass_note_on_allocates
+        (15.0, "Brass"),
         (16.0, "PhaseDistortion"), (17.0, "Wavefolder"), (18.0, "ModalResonator"),
         (19.0, "HardSync"), (20.0, "Supersaw"), (21.0, "PianoModel"),
         (22.0, "Accordion"),
@@ -321,12 +321,6 @@ fn bass_guitar_note_on_allocates() {
 #[ignore = "KNOWN RED (2026-10-30): BowedString note-on clobbers pool slots a+b (oscillator.rs:468/504-507, init_bowed_string:1521). TODO(S1): fix pool semantics, then un-ignore and re-add (14.0) to FAMILIES."]
 fn bowed_string_note_on_allocates() {
     red_family_cycle(14.0);
-}
-
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): Brass note-on clobbers pool slot a (oscillator.rs:468/508-510, init_brass:1662). TODO(S1): fix pool semantics, then un-ignore and re-add (15.0) to FAMILIES."]
-fn brass_note_on_allocates() {
-    red_family_cycle(15.0);
 }
 
 #[test]
