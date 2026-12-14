@@ -141,7 +141,7 @@ impl App {
         // Filter 1
         ui.strong("Filter 1");
         ui.horizontal(|ui| {
-            let mut ft = self.parts[part].edited_params.get("filter_type").copied().unwrap_or(0.0) as usize;
+            let mut ft = self.core_state_ui.parts[part].edited_params.get("filter_type").copied().unwrap_or(0.0) as usize;
             ui.label("Type:");
             egui::ComboBox::from_id_salt(format!("filter_type_{part}"))
                 .selected_text(*FILTER_NAMES.get(ft).unwrap_or(&"?"))
@@ -149,20 +149,20 @@ impl App {
                     for (i, name) in FILTER_NAMES.iter().enumerate() {
                         if ui.selectable_value(&mut ft, i, *name).changed() {
                             self.push_undo_snapshot_for(part);
-                            self.parts[part].edited_params.insert("filter_type".into(), ft as f32);
+                            self.core_state_ui.parts[part].edited_params.insert("filter_type".into(), ft as f32);
                             changed = true;
                         }
                     }
                 });
         });
 
-        let filter_type = self.parts[part].edited_params.get("filter_type").copied().unwrap_or(0.0) as u32;
+        let filter_type = self.core_state_ui.parts[part].edited_params.get("filter_type").copied().unwrap_or(0.0) as u32;
         let is_formant = filter_type == 3;
 
         if is_formant {
             // Formant filter controls
             ui.horizontal(|ui| {
-                let mut fv = self.parts[part].edited_params.get("formant_voice").copied().unwrap_or(0.0) as usize;
+                let mut fv = self.core_state_ui.parts[part].edited_params.get("formant_voice").copied().unwrap_or(0.0) as usize;
                 ui.label("Voice:");
                 egui::ComboBox::from_id_salt(format!("formant_voice_{part}"))
                     .selected_text(*FORMANT_VOICE_NAMES.get(fv).unwrap_or(&"?"))
@@ -170,13 +170,13 @@ impl App {
                         for (i, name) in FORMANT_VOICE_NAMES.iter().enumerate() {
                             if ui.selectable_value(&mut fv, i, *name).changed() {
                                 self.push_undo_snapshot_for(part);
-                                self.parts[part].edited_params.insert("formant_voice".into(), fv as f32);
+                                self.core_state_ui.parts[part].edited_params.insert("formant_voice".into(), fv as f32);
                                 changed = true;
                             }
                         }
                     });
 
-                let mut vw = self.parts[part].edited_params.get("formant_vowel").copied().unwrap_or(0.0) as usize;
+                let mut vw = self.core_state_ui.parts[part].edited_params.get("formant_vowel").copied().unwrap_or(0.0) as usize;
                 ui.label("Vowel:");
                 egui::ComboBox::from_id_salt(format!("formant_vowel_{part}"))
                     .selected_text(*FORMANT_VOWEL_NAMES.get(vw).unwrap_or(&"?"))
@@ -184,7 +184,7 @@ impl App {
                         for (i, name) in FORMANT_VOWEL_NAMES.iter().enumerate() {
                             if ui.selectable_value(&mut vw, i, *name).changed() {
                                 self.push_undo_snapshot_for(part);
-                                self.parts[part].edited_params.insert("formant_vowel".into(), vw as f32);
+                                self.core_state_ui.parts[part].edited_params.insert("formant_vowel".into(), vw as f32);
                                 changed = true;
                             }
                         }
@@ -206,15 +206,15 @@ impl App {
             }
 
             // Filter frequency response curve
-            let cutoff = self.parts[part].edited_params.get("filter_cutoff").copied().unwrap_or(1000.0);
-            let resonance = self.parts[part].edited_params.get("filter_resonance").copied().unwrap_or(0.0);
-            draw_filter_response(ui, cutoff, resonance, filter_type, self.sample_rate as f32);
+            let cutoff = self.core_state_ui.parts[part].edited_params.get("filter_cutoff").copied().unwrap_or(1000.0);
+            let resonance = self.core_state_ui.parts[part].edited_params.get("filter_resonance").copied().unwrap_or(0.0);
+            draw_filter_response(ui, cutoff, resonance, filter_type, self.core_state_ui.sample_rate as f32);
         }
 
         // Filter routing (not available with formant filter)
         if !is_formant {
             ui.add_space(theme::SP_SM);
-            let mut routing = self.parts[part].edited_params.get("filter_routing").copied().unwrap_or(0.0) as usize;
+            let mut routing = self.core_state_ui.parts[part].edited_params.get("filter_routing").copied().unwrap_or(0.0) as usize;
             ui.horizontal(|ui| {
                 ui.label("Routing:");
                 egui::ComboBox::from_id_salt(format!("filter_routing_{part}"))
@@ -223,7 +223,7 @@ impl App {
                         for (i, name) in FILTER_ROUTING_NAMES.iter().enumerate() {
                             if ui.selectable_value(&mut routing, i, *name).changed() {
                                 self.push_undo_snapshot_for(part);
-                                self.parts[part].edited_params.insert("filter_routing".into(), routing as f32);
+                                self.core_state_ui.parts[part].edited_params.insert("filter_routing".into(), routing as f32);
                                 changed = true;
                             }
                         }
@@ -235,7 +235,7 @@ impl App {
                 ui.add_space(theme::SP_SM);
                 ui.strong("Filter 2");
                 ui.horizontal(|ui| {
-                    let ft2 = self.parts[part].edited_params.get("filter2_type").copied().unwrap_or(0.0) as usize;
+                    let ft2 = self.core_state_ui.parts[part].edited_params.get("filter2_type").copied().unwrap_or(0.0) as usize;
                     ui.label("Type:");
                     // Filter 2: LP/HP/BP + Moog (skip Formant index 3)
                     let f2_names: &[&str] = &["LowPass", "HighPass", "BandPass", "Moog 24dB", "Moog 12dB", "Diode 18dB", "Comb", "Allpass", "Comb+", "Comb-"];
@@ -249,7 +249,7 @@ impl App {
                                 if ui.selectable_value(&mut f2_sel, i, *name).changed() {
                                     let param_val = f2_values[f2_sel];
                                     self.push_undo_snapshot_for(part);
-                                    self.parts[part].edited_params.insert("filter2_type".into(), param_val as f32);
+                                    self.core_state_ui.parts[part].edited_params.insert("filter2_type".into(), param_val as f32);
                                     changed = true;
                                 }
                             }
@@ -263,7 +263,7 @@ impl App {
                     ui.add_space(theme::SP_SM);
                     ui.strong("Inter-Filter Shaper");
                     ui.horizontal(|ui| {
-                        let mut wsm = self.parts[part].edited_params.get("inter_ws_mode").copied().unwrap_or(0.0) as usize;
+                        let mut wsm = self.core_state_ui.parts[part].edited_params.get("inter_ws_mode").copied().unwrap_or(0.0) as usize;
                         ui.label("Mode:");
                         egui::ComboBox::from_id_salt(format!("inter_ws_mode_{part}"))
                             .selected_text(*WAVE_SHAPER_MODE_NAMES.get(wsm).unwrap_or(&"?"))
@@ -271,7 +271,7 @@ impl App {
                                 for (i, name) in WAVE_SHAPER_MODE_NAMES.iter().enumerate() {
                                     if ui.selectable_value(&mut wsm, i, *name).changed() {
                                         self.push_undo_snapshot_for(part);
-                                        self.parts[part].edited_params.insert("inter_ws_mode".into(), wsm as f32);
+                                        self.core_state_ui.parts[part].edited_params.insert("inter_ws_mode".into(), wsm as f32);
                                         changed = true;
                                     }
                                 }

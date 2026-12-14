@@ -108,7 +108,7 @@ impl App {
         changed |= self.param_slider_ex(ui, "amp_decay",   "Decay",   0.0,   5.0, false, " s");
         changed |= self.param_slider(ui, "amp_sustain", "Sustain", 0.0,   1.0, false);
         changed |= self.param_slider_ex(ui, "amp_release", "Release", 0.001, 5.0, true, " s");
-        Self::draw_adsr_curve(ui, part, &self.parts[part].edited_params, "amp");
+        Self::draw_adsr_curve(ui, part, &self.core_state_ui.parts[part].edited_params, "amp");
 
         ui.add_space(theme::SP_MD);
 
@@ -119,19 +119,19 @@ impl App {
         changed |= self.param_slider_ex(ui, "filter_decay",   "Decay",   0.0,   5.0, false, " s");
         changed |= self.param_slider(ui, "filter_sustain", "Sustain", 0.0,   1.0, false);
         changed |= self.param_slider_ex(ui, "filter_release", "Release", 0.001, 5.0, true, " s");
-        Self::draw_adsr_curve(ui, part, &self.parts[part].edited_params, "filter");
+        Self::draw_adsr_curve(ui, part, &self.core_state_ui.parts[part].edited_params, "filter");
 
         // Envelope shapes
         ui.horizontal(|ui| {
-            changed |= env_shape_combo(ui, part, "Atk Shape:", "env_attack_shape", "env_atk_shape", &mut self.parts[part].edited_params);
-            changed |= env_shape_combo(ui, part, "Dec:", "env_decay_shape", "env_dec_shape", &mut self.parts[part].edited_params);
-            changed |= env_shape_combo(ui, part, "Rel:", "env_release_shape", "env_rel_shape", &mut self.parts[part].edited_params);
+            changed |= env_shape_combo(ui, part, "Atk Shape:", "env_attack_shape", "env_atk_shape", &mut self.core_state_ui.parts[part].edited_params);
+            changed |= env_shape_combo(ui, part, "Dec:", "env_decay_shape", "env_dec_shape", &mut self.core_state_ui.parts[part].edited_params);
+            changed |= env_shape_combo(ui, part, "Rel:", "env_release_shape", "env_rel_shape", &mut self.core_state_ui.parts[part].edited_params);
         });
         // Filter envelope shapes
         ui.horizontal(|ui| {
-            changed |= env_shape_combo(ui, part, "Flt Atk:", "filter_env_attack_shape", "fenv_atk_shape", &mut self.parts[part].edited_params);
-            changed |= env_shape_combo(ui, part, "Dec:", "filter_env_decay_shape", "fenv_dec_shape", &mut self.parts[part].edited_params);
-            changed |= env_shape_combo(ui, part, "Rel:", "filter_env_release_shape", "fenv_rel_shape", &mut self.parts[part].edited_params);
+            changed |= env_shape_combo(ui, part, "Flt Atk:", "filter_env_attack_shape", "fenv_atk_shape", &mut self.core_state_ui.parts[part].edited_params);
+            changed |= env_shape_combo(ui, part, "Dec:", "filter_env_decay_shape", "fenv_dec_shape", &mut self.core_state_ui.parts[part].edited_params);
+            changed |= env_shape_combo(ui, part, "Rel:", "filter_env_release_shape", "fenv_rel_shape", &mut self.core_state_ui.parts[part].edited_params);
         });
         }); // end Envelopes frame
         changed

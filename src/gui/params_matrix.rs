@@ -22,17 +22,17 @@ impl App {
             use crate::synth::mod_matrix::{ModSource, ModDest, MOD_SLOTS};
             for slot_idx in 0..MOD_SLOTS {
                 let prefix = format!("mod_{slot_idx}_");
-                let src_val = self.parts[part].edited_params.get(&format!("{prefix}source")).copied().unwrap_or(0.0);
-                let dst_val = self.parts[part].edited_params.get(&format!("{prefix}dest")).copied().unwrap_or(0.0);
-                let depth_val = self.parts[part].edited_params.get(&format!("{prefix}depth")).copied().unwrap_or(0.0);
+                let src_val = self.core_state_ui.parts[part].edited_params.get(&format!("{prefix}source")).copied().unwrap_or(0.0);
+                let dst_val = self.core_state_ui.parts[part].edited_params.get(&format!("{prefix}dest")).copied().unwrap_or(0.0);
+                let depth_val = self.core_state_ui.parts[part].edited_params.get(&format!("{prefix}depth")).copied().unwrap_or(0.0);
                 let src = ModSource::from_param(src_val);
                 let dst = ModDest::from_param(dst_val);
 
                 // Only show if this slot or any prior slot is active, plus one empty row
                 if src == ModSource::None && dst == ModDest::None && slot_idx > 0 {
                     // Check if previous slot was also empty — stop showing
-                    let prev_src = self.parts[part].edited_params.get(&format!("mod_{}_source", slot_idx - 1)).copied().unwrap_or(0.0);
-                    let prev_dst = self.parts[part].edited_params.get(&format!("mod_{}_dest", slot_idx - 1)).copied().unwrap_or(0.0);
+                    let prev_src = self.core_state_ui.parts[part].edited_params.get(&format!("mod_{}_source", slot_idx - 1)).copied().unwrap_or(0.0);
+                    let prev_dst = self.core_state_ui.parts[part].edited_params.get(&format!("mod_{}_dest", slot_idx - 1)).copied().unwrap_or(0.0);
                     if prev_src == 0.0 && prev_dst == 0.0 && slot_idx > 1 {
                         break;
                     }
@@ -50,7 +50,7 @@ impl App {
                             for (i, s) in ModSource::ALL.iter().enumerate() {
                                 if ui.selectable_value(&mut src_sel, i, s.name()).changed() {
                                     self.push_undo_snapshot_for(part);
-                                    self.parts[part].edited_params.insert(format!("{prefix}source"), ModSource::ALL[src_sel] as u8 as f32);
+                                    self.core_state_ui.parts[part].edited_params.insert(format!("{prefix}source"), ModSource::ALL[src_sel] as u8 as f32);
                                     changed = true;
                                 }
                             }
@@ -65,7 +65,7 @@ impl App {
                             for (i, d) in ModDest::ALL.iter().enumerate() {
                                 if ui.selectable_value(&mut dst_sel, i, d.name()).changed() {
                                     self.push_undo_snapshot_for(part);
-                                    self.parts[part].edited_params.insert(format!("{prefix}dest"), ModDest::ALL[dst_sel] as u8 as f32);
+                                    self.core_state_ui.parts[part].edited_params.insert(format!("{prefix}dest"), ModDest::ALL[dst_sel] as u8 as f32);
                                     changed = true;
                                 }
                             }
@@ -75,7 +75,7 @@ impl App {
                     let mut depth = depth_val;
                     if ui.add(egui::Slider::new(&mut depth, -1.0..=1.0).text("Depth").step_by(0.01)).on_hover_text("Modulation depth").changed() {
                         self.push_undo_snapshot_for(part);
-                        self.parts[part].edited_params.insert(format!("{prefix}depth"), depth);
+                        self.core_state_ui.parts[part].edited_params.insert(format!("{prefix}depth"), depth);
                         changed = true;
                     }
                 });

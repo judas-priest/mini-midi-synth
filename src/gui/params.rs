@@ -15,9 +15,9 @@ impl App {
     /// не в active_part (правки из браузера другого активного парта пишутся
     /// в правильный undo).
     pub(super) fn draw_params_editable_for(&mut self, ui: &mut egui::Ui, part: usize) {
-        let patch_idx = self.parts[part].patch_idx;
+        let patch_idx = self.core_state_ui.parts[part].patch_idx;
         let preset_name = self
-            .patches
+            .core_state_ui.patches
             .get(patch_idx)
             .map(|p| p.name.as_str())
             .unwrap_or("(none)");
@@ -73,20 +73,20 @@ impl App {
         ui.add_space(theme::SP_SM);
 
         if changed {
-            self.parts[part].params_dirty = true;
+            self.core_state_ui.parts[part].params_dirty = true;
             self.send_edited_params(part);
         }
 
         ui.add_space(theme::SP_MD);
         ui.horizontal(|ui| {
-            if self.parts[part].params_dirty {
+            if self.core_state_ui.parts[part].params_dirty {
                 ui.colored_label(egui::Color32::YELLOW, "Modified");
                 ui.separator();
             }
             if ui.button("Save as new preset...").clicked() {
                 self.save_as_user_preset();
             }
-            if self.parts[part].params_dirty && ui.button("Reset").clicked() {
+            if self.core_state_ui.parts[part].params_dirty && ui.button("Reset").clicked() {
                 self.load_edited_params(part);
                 self.send_edited_params(part);
             }
@@ -106,7 +106,7 @@ impl App {
         // Dynamics
         ui.strong("Dynamics");
         ui.horizontal(|ui| {
-            let mut vc = self.parts[part].edited_params.get("velocity_curve").copied().unwrap_or(0.0) as usize;
+            let mut vc = self.core_state_ui.parts[part].edited_params.get("velocity_curve").copied().unwrap_or(0.0) as usize;
             ui.label("Vel Curve:");
             egui::ComboBox::from_id_salt(format!("vel_curve_{part}"))
                 .selected_text(*VELOCITY_CURVE_NAMES.get(vc).unwrap_or(&"Linear"))
@@ -114,7 +114,7 @@ impl App {
                     for (i, name) in VELOCITY_CURVE_NAMES.iter().enumerate() {
                         if ui.selectable_value(&mut vc, i, *name).changed() {
                             self.push_undo_snapshot_for(part);
-                            self.parts[part].edited_params.insert("velocity_curve".into(), vc as f32);
+                            self.core_state_ui.parts[part].edited_params.insert("velocity_curve".into(), vc as f32);
                             changed = true;
                         }
                     }
@@ -138,14 +138,14 @@ impl App {
         // Play Mode
         ui.strong("Play Mode");
         ui.horizontal(|ui| {
-            let mut pmode = self.parts[part].edited_params.get("play_mode").copied().unwrap_or(0.0) as usize;
+            let mut pmode = self.core_state_ui.parts[part].edited_params.get("play_mode").copied().unwrap_or(0.0) as usize;
             egui::ComboBox::from_id_salt(format!("play_mode_{part}"))
                 .selected_text(*PLAY_MODE_NAMES.get(pmode).unwrap_or(&"Poly"))
                 .show_ui(ui, |ui| {
                     for (i, name) in PLAY_MODE_NAMES.iter().enumerate() {
                         if ui.selectable_value(&mut pmode, i, *name).changed() {
                             self.push_undo_snapshot_for(part);
-                            self.parts[part].edited_params.insert("play_mode".into(), pmode as f32);
+                            self.core_state_ui.parts[part].edited_params.insert("play_mode".into(), pmode as f32);
                             changed = true;
                         }
                     }
@@ -155,7 +155,7 @@ impl App {
         // Sustain Mode
         ui.horizontal(|ui| {
             ui.label("Sustain:");
-            let mut smode = self.parts[part].edited_params.get("sustain_mode").copied().unwrap_or(0.0) as usize;
+            let mut smode = self.core_state_ui.parts[part].edited_params.get("sustain_mode").copied().unwrap_or(0.0) as usize;
             let sustain_names = ["Hold All", "Release Others"];
             egui::ComboBox::from_id_salt(format!("sustain_mode_{part}"))
                 .selected_text(*sustain_names.get(smode).unwrap_or(&"Hold All"))
@@ -163,7 +163,7 @@ impl App {
                     for (i, name) in sustain_names.iter().enumerate() {
                         if ui.selectable_value(&mut smode, i, *name).changed() {
                             self.push_undo_snapshot_for(part);
-                            self.parts[part].edited_params.insert("sustain_mode".into(), smode as f32);
+                            self.core_state_ui.parts[part].edited_params.insert("sustain_mode".into(), smode as f32);
                             changed = true;
                         }
                     }
@@ -175,7 +175,7 @@ impl App {
         // Portamento
         ui.strong("Portamento");
         ui.horizontal(|ui| {
-            let mut pm = self.parts[part].edited_params.get("portamento_mode").copied().unwrap_or(0.0) as usize;
+            let mut pm = self.core_state_ui.parts[part].edited_params.get("portamento_mode").copied().unwrap_or(0.0) as usize;
             ui.label("Mode:");
             egui::ComboBox::from_id_salt(format!("porta_mode_{part}"))
                 .selected_text(*PORTAMENTO_MODE_NAMES.get(pm).unwrap_or(&"Off"))
@@ -183,7 +183,7 @@ impl App {
                     for (i, name) in PORTAMENTO_MODE_NAMES.iter().enumerate() {
                         if ui.selectable_value(&mut pm, i, *name).changed() {
                             self.push_undo_snapshot_for(part);
-                            self.parts[part].edited_params.insert("portamento_mode".into(), pm as f32);
+                            self.core_state_ui.parts[part].edited_params.insert("portamento_mode".into(), pm as f32);
                             changed = true;
                         }
                     }
@@ -196,11 +196,11 @@ impl App {
         // Unison
         ui.strong("Unison");
         {
-            let mut uv = self.parts[part].edited_params.get("unison_voices").copied().unwrap_or(1.0) as u32;
+            let mut uv = self.core_state_ui.parts[part].edited_params.get("unison_voices").copied().unwrap_or(1.0) as u32;
             let uv_resp = ui.add(egui::Slider::new(&mut uv, 1..=8).text("Voices")).on_hover_text("Unison voice count");
             if uv_resp.drag_started() { self.push_undo_snapshot_for(part); }
             if uv_resp.changed() {
-                self.parts[part].edited_params.insert("unison_voices".into(), uv as f32);
+                self.core_state_ui.parts[part].edited_params.insert("unison_voices".into(), uv as f32);
                 changed = true;
             }
         }
@@ -226,31 +226,31 @@ impl App {
             let arp_rate_names = ["1/4", "1/8", "1/16", "1/32", "1/4T", "1/8T"];
 
             ui.horizontal(|ui| {
-                let mut enabled = self.parts[part].edited_params.get("arp_enabled").copied().unwrap_or(0.0) > 0.5;
+                let mut enabled = self.core_state_ui.parts[part].edited_params.get("arp_enabled").copied().unwrap_or(0.0) > 0.5;
                 if ui.checkbox(&mut enabled, "Enabled").changed() {
                     self.push_undo_snapshot_for(part);
-                    self.parts[part].edited_params.insert("arp_enabled".into(), if enabled { 1.0 } else { 0.0 });
+                    self.core_state_ui.parts[part].edited_params.insert("arp_enabled".into(), if enabled { 1.0 } else { 0.0 });
                     changed = true;
                     // Send immediate arp param update
-                    let mode = self.parts[part].edited_params.get("arp_mode").copied().unwrap_or(0.0) as u8;
-                    let rate = self.parts[part].edited_params.get("arp_rate").copied().unwrap_or(1.0) as u8;
-                    let octaves = self.parts[part].edited_params.get("arp_octaves").copied().unwrap_or(1.0) as u8;
-                    let gate = self.parts[part].edited_params.get("arp_gate").copied().unwrap_or(0.5);
-                    let _ = self.ctrl_tx.push(crate::synth::ControlEvent::SetArpParams {
+                    let mode = self.core_state_ui.parts[part].edited_params.get("arp_mode").copied().unwrap_or(0.0) as u8;
+                    let rate = self.core_state_ui.parts[part].edited_params.get("arp_rate").copied().unwrap_or(1.0) as u8;
+                    let octaves = self.core_state_ui.parts[part].edited_params.get("arp_octaves").copied().unwrap_or(1.0) as u8;
+                    let gate = self.core_state_ui.parts[part].edited_params.get("arp_gate").copied().unwrap_or(0.5);
+                    let _ = self.core_state_ui.ctrl_tx.push(crate::synth::ControlEvent::SetArpParams {
                         enabled, mode, rate, octaves, gate,
                     });
                 }
 
-                let mut latch = self.parts[part].edited_params.get("arp_latch").copied().unwrap_or(0.0) > 0.5;
+                let mut latch = self.core_state_ui.parts[part].edited_params.get("arp_latch").copied().unwrap_or(0.0) > 0.5;
                 if ui.checkbox(&mut latch, "Latch").on_hover_text("Keep the arp playing after keys are released").changed() {
                     self.push_undo_snapshot_for(part);
-                    self.parts[part].edited_params.insert("arp_latch".into(), if latch { 1.0 } else { 0.0 });
+                    self.core_state_ui.parts[part].edited_params.insert("arp_latch".into(), if latch { 1.0 } else { 0.0 });
                     changed = true;
                     // Immediate live update (patch reload follows via send_edited_params)
-                    let _ = self.ctrl_tx.push(crate::synth::ControlEvent::SetArpLatch { latch });
+                    let _ = self.core_state_ui.ctrl_tx.push(crate::synth::ControlEvent::SetArpLatch { latch });
                 }
 
-                let mut amode = self.parts[part].edited_params.get("arp_mode").copied().unwrap_or(0.0) as usize;
+                let mut amode = self.core_state_ui.parts[part].edited_params.get("arp_mode").copied().unwrap_or(0.0) as usize;
                 ui.label("Mode:");
                 egui::ComboBox::from_id_salt(format!("arp_mode_{part}"))
                     .selected_text(*arp_mode_names.get(amode).unwrap_or(&"Up"))
@@ -259,13 +259,13 @@ impl App {
                         for (i, name) in arp_mode_names.iter().enumerate() {
                             if ui.selectable_value(&mut amode, i, *name).changed() {
                                 self.push_undo_snapshot_for(part);
-                                self.parts[part].edited_params.insert("arp_mode".into(), amode as f32);
+                                self.core_state_ui.parts[part].edited_params.insert("arp_mode".into(), amode as f32);
                                 changed = true;
                             }
                         }
                     });
 
-                let mut arate = self.parts[part].edited_params.get("arp_rate").copied().unwrap_or(1.0) as usize;
+                let mut arate = self.core_state_ui.parts[part].edited_params.get("arp_rate").copied().unwrap_or(1.0) as usize;
                 ui.label("Rate:");
                 egui::ComboBox::from_id_salt(format!("arp_rate_{part}"))
                     .selected_text(*arp_rate_names.get(arate).unwrap_or(&"1/8"))
@@ -274,7 +274,7 @@ impl App {
                         for (i, name) in arp_rate_names.iter().enumerate() {
                             if ui.selectable_value(&mut arate, i, *name).changed() {
                                 self.push_undo_snapshot_for(part);
-                                self.parts[part].edited_params.insert("arp_rate".into(), arate as f32);
+                                self.core_state_ui.parts[part].edited_params.insert("arp_rate".into(), arate as f32);
                                 changed = true;
                             }
                         }
@@ -282,11 +282,11 @@ impl App {
             });
 
             ui.horizontal(|ui| {
-                let mut oct = self.parts[part].edited_params.get("arp_octaves").copied().unwrap_or(1.0) as u32;
+                let mut oct = self.core_state_ui.parts[part].edited_params.get("arp_octaves").copied().unwrap_or(1.0) as u32;
                 let oct_resp = ui.add(egui::Slider::new(&mut oct, 1..=4).text("Octaves")).on_hover_text("Arpeggiator octave range");
                 if oct_resp.drag_started() { self.push_undo_snapshot_for(part); }
                 if oct_resp.changed() {
-                    self.parts[part].edited_params.insert("arp_octaves".into(), oct as f32);
+                    self.core_state_ui.parts[part].edited_params.insert("arp_octaves".into(), oct as f32);
                     changed = true;
                 }
             });
@@ -315,7 +315,7 @@ impl App {
         changed |= self.param_slider(ui, "ring_mod_mix", "Mix", 0.0, 1.0, false);
         changed |= self.param_slider_ex(ui, "ring_mod_freq", "Carrier Freq", 20.0, 8000.0, true, " Hz");
         ui.horizontal(|ui| {
-            let mut rs = self.parts[part].edited_params.get("ring_mod_shape").copied().unwrap_or(0.0) as usize;
+            let mut rs = self.core_state_ui.parts[part].edited_params.get("ring_mod_shape").copied().unwrap_or(0.0) as usize;
             ui.label("Shape:");
             egui::ComboBox::from_id_salt(format!("rm_shape_{part}"))
                 .selected_text(*RING_MOD_SHAPE_NAMES.get(rs).unwrap_or(&"Sine"))
@@ -323,7 +323,7 @@ impl App {
                     for (i, name) in RING_MOD_SHAPE_NAMES.iter().enumerate() {
                         if ui.selectable_value(&mut rs, i, *name).changed() {
                             self.push_undo_snapshot_for(part);
-                            self.parts[part].edited_params.insert("ring_mod_shape".into(), rs as f32);
+                            self.core_state_ui.parts[part].edited_params.insert("ring_mod_shape".into(), rs as f32);
                             changed = true;
                         }
                     }
@@ -367,10 +367,10 @@ impl App {
         changed |= self.param_slider(ui, "delay_feedback", "Feedback", 0.0, 0.95, false);
         changed |= self.param_slider(ui, "delay_filter", "Filter", 0.0, 0.95, false);
         {
-            let mut pp = self.parts[part].edited_params.get("delay_ping_pong").copied().unwrap_or(0.0) > 0.5;
+            let mut pp = self.core_state_ui.parts[part].edited_params.get("delay_ping_pong").copied().unwrap_or(0.0) > 0.5;
             if ui.checkbox(&mut pp, "Ping-Pong").changed() {
                 self.push_undo_snapshot_for(part);
-                self.parts[part].edited_params.insert("delay_ping_pong".into(), if pp { 1.0 } else { 0.0 });
+                self.core_state_ui.parts[part].edited_params.insert("delay_ping_pong".into(), if pp { 1.0 } else { 0.0 });
                 changed = true;
             }
         }
@@ -378,7 +378,7 @@ impl App {
         ui.add_space(theme::SP_SM);
         ui.strong("Reverb");
         ui.horizontal(|ui| {
-            let mut rt = self.parts[part].edited_params.get("reverb_type").copied().unwrap_or(0.0) as usize;
+            let mut rt = self.core_state_ui.parts[part].edited_params.get("reverb_type").copied().unwrap_or(0.0) as usize;
             ui.label("Type:");
             egui::ComboBox::from_id_salt(format!("reverb_type_{part}"))
                 .selected_text(*REVERB_TYPE_NAMES.get(rt).unwrap_or(&"Plate"))
@@ -386,13 +386,13 @@ impl App {
                     for (i, name) in REVERB_TYPE_NAMES.iter().enumerate() {
                         if ui.selectable_value(&mut rt, i, *name).changed() {
                             self.push_undo_snapshot_for(part);
-                            self.parts[part].edited_params.insert("reverb_type".into(), rt as f32);
+                            self.core_state_ui.parts[part].edited_params.insert("reverb_type".into(), rt as f32);
                             changed = true;
                         }
                     }
                 });
         });
-        let reverb_type = self.parts[part].edited_params.get("reverb_type").copied().unwrap_or(0.0) as usize;
+        let reverb_type = self.core_state_ui.parts[part].edited_params.get("reverb_type").copied().unwrap_or(0.0) as usize;
         if reverb_type == 0 {
             // Plate reverb params
             changed |= self.param_slider(ui, "reverb_mix", "Mix", 0.0, 1.0, false);
@@ -416,7 +416,7 @@ impl App {
         changed |= self.param_slider(ui, "wave_shaper_drive", "Drive", 0.0, 1.0, false);
         changed |= self.param_slider(ui, "wave_shaper_bias", "Bias", -1.0, 1.0, false);
         ui.horizontal(|ui| {
-            let mut wsm = self.parts[part].edited_params.get("wave_shaper_mode").copied().unwrap_or(0.0) as usize;
+            let mut wsm = self.core_state_ui.parts[part].edited_params.get("wave_shaper_mode").copied().unwrap_or(0.0) as usize;
             ui.label("Mode:");
             egui::ComboBox::from_id_salt(format!("ws_mode_{part}"))
                 .selected_text(*WAVE_SHAPER_MODE_NAMES.get(wsm).unwrap_or(&"Tanh"))
@@ -424,7 +424,7 @@ impl App {
                     for (i, name) in WAVE_SHAPER_MODE_NAMES.iter().enumerate() {
                         if ui.selectable_value(&mut wsm, i, *name).changed() {
                             self.push_undo_snapshot_for(part);
-                            self.parts[part].edited_params.insert("wave_shaper_mode".into(), wsm as f32);
+                            self.core_state_ui.parts[part].edited_params.insert("wave_shaper_mode".into(), wsm as f32);
                             changed = true;
                         }
                     }
@@ -453,7 +453,7 @@ impl App {
                 "DubSub", "Melt", "Pop", "BitGlitter", "DeRez2", "BussColors4", "Hombre", "Slew2",
             ];
             let num_modes = airwindows_mode_names.len();
-            let mut awm = self.parts[part].edited_params.get("airwindows_mode").copied().unwrap_or(0.0) as usize;
+            let mut awm = self.core_state_ui.parts[part].edited_params.get("airwindows_mode").copied().unwrap_or(0.0) as usize;
             ui.label("Mode:");
             egui::ComboBox::from_id_salt(format!("aw_mode_{part}"))
                 .selected_text(*airwindows_mode_names.get(awm.min(num_modes-1)).unwrap_or(&"Tape2"))
@@ -461,7 +461,7 @@ impl App {
                     for (i, name) in airwindows_mode_names.iter().enumerate() {
                         if ui.selectable_value(&mut awm, i, *name).changed() {
                             self.push_undo_snapshot_for(part);
-                            self.parts[part].edited_params.insert("airwindows_mode".into(), i as f32);
+                            self.core_state_ui.parts[part].edited_params.insert("airwindows_mode".into(), i as f32);
                             changed = true;
                         }
                     }
