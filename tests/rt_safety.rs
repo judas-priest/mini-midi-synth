@@ -249,7 +249,7 @@ fn note_on_guarded_for_every_oscillator_family() {
     const FAMILIES: &[(f32, &str)] = &[
         (0.0, "Sine"), (1.0, "Saw"), (2.0, "Square"), (3.0, "Triangle"),
         (4.0, "Fm"), (5.0, "Noise"),
-        // 6.0 KarplusStrong  — KNOWN RED, see karplus_strong_note_on_allocates
+        (6.0, "KarplusStrong"),
         (7.0, "Organ"),
         (8.0, "FmPiano"),
         // 9.0 CommutedPiano — KNOWN RED, see commuted_piano_note_on_allocates
@@ -297,12 +297,6 @@ fn red_family_cycle(osc_type: f32) {
     drop(spent);
     let _ = engine.handle_control(ControlEvent::SetPartEnabled { part: 0, enabled: true });
     guarded_note_cycle(&mut engine);
-}
-
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): KS note-on clobbers pool slot — return_buf drops the previous 28000 B pooled Vec inside the guard (oscillator.rs:468 via reclaim_buffers:488, init_ks:702). TODO(S1): swap pools instead of clobbering, then un-ignore and re-add (6.0, KarplusStrong) to FAMILIES."]
-fn karplus_strong_note_on_allocates() {
-    red_family_cycle(6.0);
 }
 
 #[test]

@@ -14,6 +14,8 @@
 
 use std::f32::consts::PI;
 
+use super::oscillator::Oscillator;
+
 /// Playing style.
 #[derive(Clone, Copy, PartialEq)]
 pub enum BassStyle {
@@ -164,10 +166,16 @@ impl BassModel {
         }
     }
 
-    /// Return internal buffers for reuse by the pool.
-    pub fn return_buffers(self, pool_a: &mut Vec<f32>, pool_b: &mut Vec<f32>) {
-        *pool_a = self.buffer;
-        *pool_b = self.buffer2;
+    /// Return internal buffers for reuse by the pool. Routed through
+    /// Oscillator::return_buf (swap-not-clobber) — a direct `*pool = buf`
+    /// would clobber the slot and free the pooled buffer on the audio thread.
+    pub fn return_buffers(
+        self,
+        pool_a: &mut Vec<f32>, ov_a: &mut Option<Vec<f32>>,
+        pool_b: &mut Vec<f32>, ov_b: &mut Option<Vec<f32>>,
+    ) {
+        Oscillator::return_buf(pool_a, ov_a, self.buffer);
+        Oscillator::return_buf(pool_b, ov_b, self.buffer2);
     }
 
     /// Initialize with pre-allocated buffers (no heap allocation).

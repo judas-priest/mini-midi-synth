@@ -417,10 +417,18 @@ pub struct Oscillator {
     noise_state: u32,
     state: OscState,
     /// Pre-allocated delay line buffers — reused across note-ons to avoid RT allocation.
+    /// pool_overflow holds the surplus of each slot: a return with a bigger
+    /// capacity than the main slot swaps itself into the main slot and the
+    /// displaced buffer lands here (never freed on the audio thread).
+    /// Invariant: at most 2 live (cap>0) buffers per slot — main + overflow.
+    /// Slot emptiness is `capacity() == 0`, NOT `is_empty()`: after a take the
+    /// main slot is len-0 but keeps its 28 KB capacity.
     pool_a: Vec<f32>,
     pool_b: Vec<f32>,
     pool_c: Vec<f32>,
     pool_d: Vec<f32>,
+    /// Surplus slot per pool (index 0..3 ↔ pool_a..pool_d) — see the pool docs above.
+    pool_overflow: [Option<Vec<f32>>; 4],
     // ── Plaits (Twist) parameters ──────────────────────────────────────────
     pub twist_engine:    u32,   // 0-23 engine index
     pub twist_harmonics: f32,   // 0..1
@@ -451,6 +459,7 @@ impl Oscillator {
             pool_b: Vec::with_capacity(MAX_DELAY),
             pool_c: Vec::with_capacity(MAX_DELAY),
             pool_d: Vec::with_capacity(MAX_DELAY),
+            pool_overflow: [None, None, None, None],
             twist_engine: 0,
             twist_harmonics: 0.5,
             twist_timbre: 0.5,
@@ -469,7 +478,22 @@ impl Oscillator {
 
     /// Take a buffer from pool, resized to `n` and cleared.
     /// The pool Vec is left empty (moved out); caller must put it into OscState.
-    fn take_buf(pool: &mut Vec<f32>, n: usize) -> Vec<f32> {
+    /// Sourced by CAPACITY (not len): the main slot is preferred; only when it
+    /// is too small does the overflow buffer move up. With capacity >= n the
+    /// resize below never touches the heap.
+    fn take_buf(pool: &mut Vec<f32>, overflow: &mut Option<Vec<f32>>, n: usize) -> Vec<f32> {
+        if pool.capacity() < n {
+            if let Some(existing) = overflow {
+                if existing.capacity() >= n {
+                    std::mem::swap(pool, existing);
+                    *overflow = None;
+                }
+            }
+        }
+        debug_assert!(
+            pool.capacity() > 0,
+            "pool slot born cap-0 — new() must seed with_capacity(MAX_DELAY)"
+        );
         let mut buf = std::mem::take(pool);
         buf.resize(n, 0.0);
         buf.fill(0.0);
@@ -477,8 +501,44 @@ impl Oscillator {
     }
 
     /// Return a buffer back to a pool slot (for reuse on next note-on).
-    fn return_buf(pool: &mut Vec<f32>, buf: Vec<f32>) {
-        *pool = buf;
+    /// Swap-not-clobber semantics: nothing with a heap allocation is ever
+    /// dropped here. cap-0 placeholders (the empty Vec::new()s reset() puts
+    /// into the state) are discarded — dropping them touches no heap, which is
+    /// exactly what kills the S0 clobber where a placeholder used to be stored
+    /// over a fresh 28 KB pooled buffer (freeing it, and forcing the next take
+    /// to resize-allocate from cap 0). Live buffers keep both slots fed:
+    /// bigger-capacity returns swap into main, the displaced buffer lives on
+    /// in `overflow`.
+    /// INVARIANT: at most 2 live (cap>0) buffers per slot (main + overflow).
+    /// It holds because reclaim/take are 1:1 per family: a buffer enters the
+    /// state only via take_buf (from these slots) and leaves only via
+    /// reclaim_buffers (back into them). If it ever breaks, the displaced
+    /// smaller Vec is dropped IN RELEASE (a free on the audio thread —
+    /// debug_assert is compiled out), hence the metrics counter as detector;
+    /// extending Trash for Vec<f32> payloads is a user decision (slot cost
+    /// 27 KB × 32), see plan 2026-11-08-rt-allocations Task 3.
+    pub(crate) fn return_buf(pool: &mut Vec<f32>, overflow: &mut Option<Vec<f32>>, mut buf: Vec<f32>) {
+        if buf.capacity() == 0 { return; }
+        if pool.capacity() == 0 {
+            *pool = buf;
+            return;
+        }
+        if pool.capacity() < buf.capacity() {
+            std::mem::swap(pool, &mut buf);
+        }
+        match overflow {
+            None => *overflow = Some(buf),
+            Some(existing) => {
+                if existing.capacity() < buf.capacity() {
+                    std::mem::swap(existing, &mut buf);
+                }
+                if buf.capacity() > 0 {
+                    debug_assert!(false, "pool invariant broken: 3rd live buffer for one slot");
+                    crate::metrics::METRICS.note_pool_overflow_drop();
+                    drop(buf);
+                }
+            }
+        }
     }
 
     pub fn set_detune(&mut self, detune: f32) {
@@ -497,31 +557,36 @@ impl Oscillator {
         let old = std::mem::replace(&mut self.state, OscState::Simple { phase: 0.0 });
         match old {
             OscState::KarplusStrong { buffer, .. } => {
-                Self::return_buf(&mut self.pool_a, buffer);
+                Self::return_buf(&mut self.pool_a, &mut self.pool_overflow[0], buffer);
             }
             OscState::CommutedPiano { buffer, buffer2, .. } => {
-                Self::return_buf(&mut self.pool_a, buffer);
-                Self::return_buf(&mut self.pool_b, buffer2);
+                Self::return_buf(&mut self.pool_a, &mut self.pool_overflow[0], buffer);
+                Self::return_buf(&mut self.pool_b, &mut self.pool_overflow[1], buffer2);
             }
             OscState::BandedWG { buffers, .. } => {
                 let [b0, b1, b2, b3] = buffers;
-                Self::return_buf(&mut self.pool_a, b0);
-                Self::return_buf(&mut self.pool_b, b1);
-                Self::return_buf(&mut self.pool_c, b2);
-                Self::return_buf(&mut self.pool_d, b3);
+                Self::return_buf(&mut self.pool_a, &mut self.pool_overflow[0], b0);
+                Self::return_buf(&mut self.pool_b, &mut self.pool_overflow[1], b1);
+                Self::return_buf(&mut self.pool_c, &mut self.pool_overflow[2], b2);
+                Self::return_buf(&mut self.pool_d, &mut self.pool_overflow[3], b3);
             }
             OscState::BassGuitar(model) => {
-                model.return_buffers(&mut self.pool_a, &mut self.pool_b);
+                // Destructure: the borrow checker cannot prove two distinct
+                // indexes of the same array field are disjoint in one call.
+                let pool_a = &mut self.pool_a;
+                let pool_b = &mut self.pool_b;
+                let [ov_a, ov_b, _, _] = &mut self.pool_overflow;
+                model.return_buffers(pool_a, ov_a, pool_b, ov_b);
             }
             OscState::BowedString { nut_delay, bridge_delay, .. } => {
-                Self::return_buf(&mut self.pool_a, nut_delay);
-                Self::return_buf(&mut self.pool_b, bridge_delay);
+                Self::return_buf(&mut self.pool_a, &mut self.pool_overflow[0], nut_delay);
+                Self::return_buf(&mut self.pool_b, &mut self.pool_overflow[1], bridge_delay);
             }
             OscState::Brass { bore_delay, .. } => {
-                Self::return_buf(&mut self.pool_a, bore_delay);
+                Self::return_buf(&mut self.pool_a, &mut self.pool_overflow[0], bore_delay);
             }
             OscState::Saxophone { delay, .. } => {
-                Self::return_buf(&mut self.pool_a, delay);
+                Self::return_buf(&mut self.pool_a, &mut self.pool_overflow[0], delay);
             }
             // Wavetable storage is Arc-shared; let Drop free it when the
             // last reference goes away (cannot recycle into the pool).
@@ -713,7 +778,7 @@ impl Oscillator {
         let frac = delay_total - n as f32;
         let allpass_coeff = (1.0 - frac) / (1.0 + frac);
 
-        let mut buffer = Self::take_buf(&mut self.pool_a, n);
+        let mut buffer = Self::take_buf(&mut self.pool_a, &mut self.pool_overflow[0], n);
         let mut state = self.noise_state;
         for s in buffer.iter_mut() {
             super::dsp_utils::xorshift32(&mut state);
@@ -818,8 +883,8 @@ impl Oscillator {
         let strike_pos = 1.0 / (7.0 + normalized * 2.0); // moves toward bridge for treble
 
         // Generate hammer force pulse with soundboard coloring
-        let mut buffer = Self::take_buf(&mut self.pool_a, n1);
-        let mut buffer2 = Self::take_buf(&mut self.pool_b, n2);
+        let mut buffer = Self::take_buf(&mut self.pool_a, &mut self.pool_overflow[0], n1);
+        let mut buffer2 = Self::take_buf(&mut self.pool_b, &mut self.pool_overflow[1], n2);
 
         let mut state = self.noise_state;
         let hammer_amp = 0.3 + 0.5 * velocity; // louder with velocity
@@ -908,23 +973,27 @@ impl Oscillator {
     pub fn init_banded_wg(&mut self, freq: f32) {
         self.reclaim_buffers();
         let inharmonicity = 0.0003;
+        // Delay lengths first, so the buffers come out of the pools already
+        // sized (take_buf routes through the capacity selection + resize).
+        let mut delays = [2usize; 4];
+        for (delay, i) in delays.iter_mut().zip(0..4) {
+            let partial = (i + 1) as f32;
+            let partial_freq = freq * partial * (1.0 + inharmonicity * partial * partial).sqrt();
+            *delay = ((self.sample_rate / partial_freq) as usize).max(2);
+        }
         let mut buffers: [Vec<f32>; 4] = [
-            std::mem::take(&mut self.pool_a),
-            std::mem::take(&mut self.pool_b),
-            std::mem::take(&mut self.pool_c),
-            std::mem::take(&mut self.pool_d),
+            Self::take_buf(&mut self.pool_a, &mut self.pool_overflow[0], delays[0]),
+            Self::take_buf(&mut self.pool_b, &mut self.pool_overflow[1], delays[1]),
+            Self::take_buf(&mut self.pool_c, &mut self.pool_overflow[2], delays[2]),
+            Self::take_buf(&mut self.pool_d, &mut self.pool_overflow[3], delays[3]),
         ];
         let mut positions = [0usize; 4];
         let mut filter_states = [0.0f32; 4];
 
         let mut state = self.noise_state;
         for i in 0..4 {
+            let delay = delays[i];
             let partial = (i + 1) as f32;
-            let partial_freq = freq * partial * (1.0 + inharmonicity * partial * partial).sqrt();
-            let delay = (self.sample_rate / partial_freq) as usize;
-            let delay = delay.max(2);
-
-            buffers[i].resize(delay, 0.0);
 
             let excite_len = ((0.002 * self.sample_rate) as usize).clamp(2, delay);
             let amp_scale = 1.0 / partial;
@@ -1446,8 +1515,11 @@ impl Oscillator {
     ) {
         self.reclaim_buffers();
         let mut model = BassModel::new();
-        let buf_a = std::mem::take(&mut self.pool_a);
-        let buf_b = std::mem::take(&mut self.pool_b);
+        // take_buf with n=0 keeps the old raw-mem::take semantics exactly: the
+        // buffer is handed over unsized and init_inner resize()s it (within
+        // the pooled capacity, so still no heap op).
+        let buf_a = Self::take_buf(&mut self.pool_a, &mut self.pool_overflow[0], 0);
+        let buf_b = Self::take_buf(&mut self.pool_b, &mut self.pool_overflow[1], 0);
         model.init_with_buffers(freq, velocity, style, tone, body, pickup, self.sample_rate, buf_a, buf_b);
         self.state = OscState::BassGuitar(model);
     }
@@ -1547,8 +1619,8 @@ impl Oscillator {
         // +1 integer headroom + ceil(2% = max вибрато-сдвиг) — иначе вибрато
         // modulate read за кольцом → alias-прыжки питча каждую вибрато-фазу
         let vib_headroom = (0.02 * base_delay).ceil() as usize + 1;
-        let mut nut_delay = Self::take_buf(&mut self.pool_a, n_nut + vib_headroom);
-        let mut bridge_delay = Self::take_buf(&mut self.pool_b, n_bridge + vib_headroom);
+        let mut nut_delay = Self::take_buf(&mut self.pool_a, &mut self.pool_overflow[0], n_nut + vib_headroom);
+        let mut bridge_delay = Self::take_buf(&mut self.pool_b, &mut self.pool_overflow[1], n_bridge + vib_headroom);
         // KS-канон: шумовой сид delay-линий — без него excitation starvation.
         // Тот же xorshift-идиом, что в init_brass bore-сиде.
         let seed = 0.005 * velocity; // сим-верифицировано: ±0.005 достаточно
@@ -1827,7 +1899,7 @@ impl Oscillator {
         let bell_a1 = 1.0 - (-TAU * bell_fc / sr).exp();
 
         // Seed bore with tiny noise burst to kickstart self-oscillation
-        let mut bore = Self::take_buf(&mut self.pool_a, n);
+        let mut bore = Self::take_buf(&mut self.pool_a, &mut self.pool_overflow[0], n);
         let mut rng = 0xDEADBEEFu32;
         for s in bore.iter_mut() {
             super::dsp_utils::xorshift32(&mut rng);
@@ -2565,7 +2637,7 @@ impl Oscillator {
         let offset = 0.6 + embouchure * 0.1;
         let pressure = (0.4 + blow_pressure * 0.35) * velocity;
 
-        let mut buf = Self::take_buf(&mut self.pool_a, n);
+        let mut buf = Self::take_buf(&mut self.pool_a, &mut self.pool_overflow[0], n);
         // Seed with noise burst to kickstart oscillation
         let mut rng = 0xDEADBEEFu32;
         for s in buf.iter_mut() {
