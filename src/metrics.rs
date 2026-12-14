@@ -24,6 +24,13 @@ pub struct Metrics {
     /// Buffer size actually negotiated with the device (may differ from the
     /// requested one — negotiate_config silently falls back).
     actual_buffer_size: AtomicU32,
+    /// Drum undo/redo GUI syncs skipped because both sync boxes were still in
+    /// flight (drum.rs take_sync_box). Detector for the sync-pool protocol.
+    drum_sync_dropped: AtomicU64,
+    /// Pool-return overflow: a third live buffer appeared for an oscillator
+    /// pool slot and the smaller one had to be dropped (oscillator.rs
+    /// return_buf). Invariant ≤2 live buffers per slot says this never fires.
+    pool_overflow_dropped: AtomicU64,
 }
 
 /// The one instance. See the module note on why this is global.
@@ -39,7 +46,19 @@ impl Metrics {
             callback_us_sum: AtomicU64::new(0),
             callback_count: AtomicU32::new(0),
             actual_buffer_size: AtomicU32::new(0),
+            drum_sync_dropped: AtomicU64::new(0),
+            pool_overflow_dropped: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn note_drum_sync_drop(&self) {
+        self.drum_sync_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn note_pool_overflow_drop(&self) {
+        self.pool_overflow_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]

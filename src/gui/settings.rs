@@ -420,8 +420,15 @@ impl App {
                     }
                     ParamFeedback::DrumPatternsSync { patterns } => {
                         // Engine-side undo/redo — the GUI mirror was stale
-                        // (notes on screen, silence on playback)
+                        // (notes on screen, silence on playback).
+                        // DrumPattern is Copy: copy the array out and return
+                        // the box to the engine's sync pool
+                        // (ControlEvent::DrumPatternsSyncReturn), so the next
+                        // engine-side undo/redo still has a box to send.
                         self.drum_seq_ui.drum_patterns = *patterns;
+                        let _ = self.core_state_ui.ctrl_tx.push(
+                            ControlEvent::DrumPatternsSyncReturn { patterns },
+                        );
                     }
                     ParamFeedback::DrumCleared { pattern } => {
                         if (pattern as usize) < self.drum_seq_ui.drum_patterns.len() {

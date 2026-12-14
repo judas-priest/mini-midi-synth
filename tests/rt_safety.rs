@@ -238,33 +238,33 @@ fn guarded_note_cycle(engine: &mut SynthEngine) {
 /// OscType 27 (Wavetable) is covered by the QW-batch plan
 /// (wavetable_note_on_does_not_allocate) and intentionally excluded here.
 ///
-/// KNOWN-RED families (2026-10-30, finding of audit S0) are NOT in this table:
-/// they each abort under the guard and are pinned by the ignored
-/// `*_note_on_allocates` tests below — 8 of the 29 families allocate/free on
-/// note-on today. TODO(S1): fix the pool-swap / voice-rebuild paths, move the
-/// entries back into FAMILIES and un-ignore the pins.
+/// Complete: all 30 OscType variants minus 27.0 (Wavetable, covered by the
+/// QW-batch test above) are in FAMILIES. The 8 KNOWN-RED families of audit S0
+/// (2026-10-30) were pinned by ignored `*_note_on_allocates` tests until the
+/// rt-allocations plan (2026-11-08) fixed the shared pool mechanism (swap-not-
+/// clobber), the Twist voice lifecycle and the drum undo/redo boxes — the
+/// pins are gone, everything below runs green inside the guard.
 #[test]
 fn note_on_guarded_for_every_oscillator_family() {
     // (osc_type value, family name) — OscType::from_param, oscillator.rs:95-126
     const FAMILIES: &[(f32, &str)] = &[
         (0.0, "Sine"), (1.0, "Saw"), (2.0, "Square"), (3.0, "Triangle"),
         (4.0, "Fm"), (5.0, "Noise"),
-        // 6.0 KarplusStrong  — KNOWN RED, see karplus_strong_note_on_allocates
+        (6.0, "KarplusStrong"),
         (7.0, "Organ"),
         (8.0, "FmPiano"),
-        // 9.0 CommutedPiano — KNOWN RED, see commuted_piano_note_on_allocates
-        // 10.0 BandedWG     — KNOWN RED, see banded_wg_note_on_allocates
+        (9.0, "CommutedPiano"),
+        (10.0, "BandedWG"),
         (11.0, "AdditivePiano"), (12.0, "DrumSynth"),
-        // 13.0 BassGuitar   — KNOWN RED, see bass_guitar_note_on_allocates
-        // 14.0 BowedString  — KNOWN RED, see bowed_string_note_on_allocates
-        // 15.0 Brass        — KNOWN RED, see brass_note_on_allocates
+        (13.0, "BassGuitar"),
+        (14.0, "BowedString"),
+        (15.0, "Brass"),
         (16.0, "PhaseDistortion"), (17.0, "Wavefolder"), (18.0, "ModalResonator"),
         (19.0, "HardSync"), (20.0, "Supersaw"), (21.0, "PianoModel"),
         (22.0, "Accordion"),
-        // 23.0 Saxophone    — KNOWN RED, see saxophone_note_on_allocates
+        (23.0, "Saxophone"),
         (24.0, "ElectricPiano"), (25.0, "Alias"), (26.0, "Window"),
-        (28.0, "Fm3"),
-        // 29.0 Twist        — KNOWN RED, see twist_note_on_allocates
+        (28.0, "Fm3"), (29.0, "Twist"),
     ];
     for (osc, _name) in FAMILIES {
         let patch = init_patch_with(&[("osc_type", *osc)]);
@@ -276,21 +276,16 @@ fn note_on_guarded_for_every_oscillator_family() {
     }
 }
 
-// ── KNOWN-RED family pins (found 2026-10-30, audit S0 — NOT fixed here) ─────
+// ── Family note-on regression cycle (ex-KNOWN-RED pins, audit S0) ───────────
 //
-// Every test below is a RED finding of this suite: the family's note-on
-// aborts under assert_no_alloc (the abort message reports the layout of the
-// denied op — note that a forbidden DEALLOC of N bytes is also reported as
-// "memory allocation of N bytes failed"). Each pin documents the alloc site.
-// Do NOT fix prod code in this plan; TODO(S1) un-ignores them.
-//
-// Shared mechanism for the pool families (6/9/10/13/14/15/23): every note-on
-// runs Voice::init (voice.rs:249+) → Oscillator::reset/init_* →
-// reclaim_buffers (oscillator.rs:481) → return_buf (oscillator.rs:468),
-// which OVERWRITES the pool slot — dropping the previous pooled
-// Vec::with_capacity(MAX_DELAY = 7000 f32 = 28000 bytes) while the audio
-// guard is held. The pools need swap-not-clobber semantics (S1).
+// All eight pins created by audit S0 (2026-10-30) are fixed and folded back
+// into FAMILIES above: the pool families (6/9/10/13/14/15/23) by the
+// swap-not-clobber pools, Twist (29) by eager voice allocation. The harness
+// below is kept for the next family that turns RED under the guard —
+// reproducing is one `red_family_cycle(<type>)` away (a forbidden DEALLOC of
+// N bytes is reported by the guard as "memory allocation of N bytes failed").
 
+#[allow(dead_code)] // harness kept for future REDs (pins removed 2026-11-08)
 fn red_family_cycle(osc_type: f32) {
     let patch = init_patch_with(&[("osc_type", osc_type)]);
     let mut engine = SynthEngine::new(SR);
@@ -300,52 +295,74 @@ fn red_family_cycle(osc_type: f32) {
     guarded_note_cycle(&mut engine);
 }
 
+/// Drum undo/redo round-trip (TC-DRUM, plan 2026-11-08-rt-allocations Task 1):
+/// snapshot → edit → undo → redo → cancel_redo must not allocate OR free on
+/// the audio thread. The old design Box::new-ed snapshots on every destructive
+/// op (save_snapshot / clear_pattern / undo→redo promotion) and dropped the
+/// redo box inside cancel_redo — all four sites lived inside the guard. The
+/// fix pre-allocates undo/redo/sync buffers in StepSequencer::new and returns
+/// the sync box to the engine via ControlEvent::DrumPatternsSyncReturn, the
+/// same "boxes travel back" contract as DrumLoadKit.
 #[test]
-#[ignore = "KNOWN RED (2026-10-30): KS note-on clobbers pool slot — return_buf drops the previous 28000 B pooled Vec inside the guard (oscillator.rs:468 via reclaim_buffers:488, init_ks:702). TODO(S1): swap pools instead of clobbering, then un-ignore and re-add (6.0, KarplusStrong) to FAMILIES."]
-fn karplus_strong_note_on_allocates() {
-    red_family_cycle(6.0);
-}
+fn drum_undo_redo_cycle_does_not_allocate() {
+    use mini_midi_synth::synth::ParamFeedback;
 
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): CommutedPiano note-on clobbers pool slots a+b (oscillator.rs:468/490-492, init_commuted_piano:738) — 2x 28000 B freed inside the guard. TODO(S1): fix pool semantics, then un-ignore and re-add (9.0) to FAMILIES."]
-fn commuted_piano_note_on_allocates() {
-    red_family_cycle(9.0);
-}
+    let mut engine = SynthEngine::new(SR);
+    let (fb_tx, mut fb_rx) = rtrb::RingBuffer::<ParamFeedback>::new(16);
+    engine.set_feedback_tx(fb_tx);
+    let (trash_tx, mut trash_rx) = mini_midi_synth::trash::channel();
+    engine.set_trash_tx(trash_tx);
 
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): BandedWG note-on clobbers pool slots a..d (oscillator.rs:468/494-499, init_banded_wg:905) — up to 4x 28000 B freed inside the guard. TODO(S1): fix pool semantics, then un-ignore and re-add (10.0) to FAMILIES."]
-fn banded_wg_note_on_allocates() {
-    red_family_cycle(10.0);
-}
+    assert_no_alloc(|| {
+        // snapshot (save_snapshot inside DrumSeqRecord)
+        let _ = engine.handle_control(ControlEvent::DrumSeqRecord { recording: true });
+        engine.handle_event(MidiEvent::NoteOn { channel: 9, note: 38, velocity: 100 }); // edit (recorded hit)
+        let _ = engine.handle_control(ControlEvent::DrumSeqRecord { recording: false });
+        // undo → redo sync box out; redo re-arms undo; undo again re-arms redo
+        let _ = engine.handle_control(ControlEvent::DrumSeqUndo);
+        let _ = engine.handle_control(ControlEvent::DrumSeqRedo);
+        let _ = engine.handle_control(ControlEvent::DrumSeqUndo);
+        // cancel_redo with an ARMED redo (today: drops the redo Box on RT)
+        let _ = engine.handle_control(ControlEvent::DrumSeqRecord { recording: true });
+        let _ = engine.handle_control(ControlEvent::DrumSeqRecord { recording: false });
+        // clear_pattern = cancel_redo + snapshot, both previously Box::new sites
+        let _ = engine.handle_control(ControlEvent::DrumSeqClear);
+        // fresh cycle: undo → redo
+        let _ = engine.handle_control(ControlEvent::DrumSeqUndo);
+        let _ = engine.handle_control(ControlEvent::DrumSeqRedo);
+    });
 
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): BassGuitar note-on clobbers pool slots a+b (oscillator.rs:468/501-503, init_bass_guitar:1439). TODO(S1): fix pool semantics, then un-ignore and re-add (13.0) to FAMILIES."]
-fn bass_guitar_note_on_allocates() {
-    red_family_cycle(13.0);
-}
+    // GUI side: drain the sync boxes OUTSIDE the guard and return them, the
+    // way settings.rs drain_feedback does — the pool must refill for the next
+    // undo/redo (recycle round-trip).
+    let mut returned = 0;
+    while let Ok(fb) = fb_rx.pop() {
+        if let ParamFeedback::DrumPatternsSync { patterns } = fb {
+            let _ = engine.handle_control(ControlEvent::DrumPatternsSyncReturn { patterns });
+            returned += 1;
+        }
+    }
+    // Exactly 2: the pool has two boxes, both went out during the guard; the
+    // later syncs in the same batch hit the documented best-effort skip path
+    // (None + metrics counter — still allocation-free).
+    assert_eq!(returned, 2, "pool capacity: both sync boxes in flight");
 
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): BowedString note-on clobbers pool slots a+b (oscillator.rs:468/504-507, init_bowed_string:1521). TODO(S1): fix pool semantics, then un-ignore and re-add (14.0) to FAMILIES."]
-fn bowed_string_note_on_allocates() {
-    red_family_cycle(14.0);
-}
-
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): Brass note-on clobbers pool slot a (oscillator.rs:468/508-510, init_brass:1662). TODO(S1): fix pool semantics, then un-ignore and re-add (15.0) to FAMILIES."]
-fn brass_note_on_allocates() {
-    red_family_cycle(15.0);
-}
-
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): Saxophone note-on clobbers pool slot a (oscillator.rs:468/511-513, init_saxophone:2412). TODO(S1): fix pool semantics, then un-ignore and re-add (23.0) to FAMILIES."]
-fn saxophone_note_on_allocates() {
-    red_family_cycle(23.0);
-}
-
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): Twist (Plaits) note-on rebuilds the voice — TwistVoice::new Box-allocates a fresh mi_plaits_dsp Voice per note (oscillator.rs:2752, struct at :64). TODO(S1): keep the Voice allocated and only re-init, then un-ignore and re-add (29.0) to FAMILIES."]
-fn twist_note_on_allocates() {
-    red_family_cycle(29.0);
+    // A second guarded round-trip AFTER the return proves the pool recycled:
+    // without the boxes back, undo would silently skip the GUI sync (None +
+    // metrics) — that path is allocation-free too, but the round-trip must be.
+    assert_no_alloc(|| {
+        let _ = engine.handle_control(ControlEvent::DrumSeqUndo);
+        let _ = engine.handle_control(ControlEvent::DrumSeqRedo);
+    });
+    let mut returned2 = 0;
+    while let Ok(fb) = fb_rx.pop() {
+        if let ParamFeedback::DrumPatternsSync { patterns } = fb {
+            let _ = engine.handle_control(ControlEvent::DrumPatternsSyncReturn { patterns });
+            returned2 += 1;
+        }
+    }
+    assert_eq!(returned2, 2, "recycle round-trip: both boxes came back and were re-issued");
+    assert_eq!(trash_rx.drain(), 0, "no heap-owning event may leak to the trash path");
 }
 
 /// 16-slot fx_chain: slot params are read per block, slot DSP instances are
