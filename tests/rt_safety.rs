@@ -261,7 +261,7 @@ fn note_on_guarded_for_every_oscillator_family() {
         (16.0, "PhaseDistortion"), (17.0, "Wavefolder"), (18.0, "ModalResonator"),
         (19.0, "HardSync"), (20.0, "Supersaw"), (21.0, "PianoModel"),
         (22.0, "Accordion"),
-        // 23.0 Saxophone    — KNOWN RED, see saxophone_note_on_allocates
+        (23.0, "Saxophone"),
         (24.0, "ElectricPiano"), (25.0, "Alias"), (26.0, "Window"),
         (28.0, "Fm3"), (29.0, "Twist"),
     ];
@@ -321,12 +321,6 @@ fn bass_guitar_note_on_allocates() {
 #[ignore = "KNOWN RED (2026-10-30): BowedString note-on clobbers pool slots a+b (oscillator.rs:468/504-507, init_bowed_string:1521). TODO(S1): fix pool semantics, then un-ignore and re-add (14.0) to FAMILIES."]
 fn bowed_string_note_on_allocates() {
     red_family_cycle(14.0);
-}
-
-#[test]
-#[ignore = "KNOWN RED (2026-10-30): Saxophone note-on clobbers pool slot a (oscillator.rs:468/511-513, init_saxophone:2412). TODO(S1): fix pool semantics, then un-ignore and re-add (23.0) to FAMILIES."]
-fn saxophone_note_on_allocates() {
-    red_family_cycle(23.0);
 }
 
 /// Drum undo/redo round-trip (TC-DRUM, plan 2026-11-08-rt-allocations Task 1):
