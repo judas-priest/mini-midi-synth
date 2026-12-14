@@ -102,9 +102,32 @@ pub struct AudioSettings {
     pub sf2_trim_db: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MidiSettings {
-    pub port_name: Option<String>,
+    /// Выбранные MIDI-входы (мультипорт: клавиатура + футсвич).
+    /// Миграция из старого port_name: Option<String> — None→[], Some(n)→[n]
+    /// (ручной Deserialize ниже: derive не видит старое поле, если новое
+    /// отсутствует).
+    #[serde(default)]
+    pub port_names: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for MidiSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            port_names: Option<Vec<String>>,
+            #[serde(default)]
+            port_name: Option<String>,
+        }
+        let raw = Raw::deserialize(d)?;
+        let port_names = raw.port_names.unwrap_or_else(|| {
+            // Старый конфиг: одиночный порт → одноэлементный Vec.
+            raw.port_name.map(|n| vec![n]).unwrap_or_default()
+        });
+        Ok(MidiSettings { port_names })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -294,7 +317,7 @@ impl Default for Config {
                 dsp_trim_db: 0.0,
                 sf2_trim_db: 0.0,
             },
-            midi: MidiSettings { port_name: None },
+            midi: MidiSettings { port_names: Vec::new() },
             cc_map: None,
             sf2: Sf2Settings::default(),
             ui: UiSettings {
@@ -441,6 +464,36 @@ mod tests {
         }"#;
         let cfg: Config = serde_json::from_str(json).expect("legacy config must parse");
         assert_eq!(cfg.audio.sample_rate, 48000);
+    }
+
+    #[test]
+    fn midi_port_names_migration_from_legacy_option() {
+        // Миграция port_name: Option<String> → port_names: Vec<String>.
+        // Some(n) → [n].
+        let legacy_some: MidiSettings = serde_json::from_str(r#"{"port_name": "SMK-37 Pro"}"#)
+            .expect("legacy Some(port_name) must parse");
+        assert_eq!(legacy_some.port_names, vec!["SMK-37 Pro".to_string()]);
+        // None → [].
+        let legacy_none: MidiSettings =
+            serde_json::from_str(r#"{"port_name": null}"#).expect("legacy None must parse");
+        assert!(legacy_none.port_names.is_empty());
+        // Новый формат → как есть.
+        let new_fmt: MidiSettings = serde_json::from_str(
+            r#"{"port_names": ["SMK-37 Pro", "FootCtrl Plus"]}"#,
+        )
+        .expect("new port_names must parse");
+        assert_eq!(
+            new_fmt.port_names,
+            vec!["SMK-37 Pro".to_string(), "FootCtrl Plus".to_string()]
+        );
+        // Пустой → [].
+        let empty: MidiSettings =
+            serde_json::from_str(r#"{"port_names": []}"#).expect("empty port_names must parse");
+        assert!(empty.port_names.is_empty());
+        // Round-trip: новый файл пишет только port_names.
+        let saved = serde_json::to_string(&legacy_some).expect("serialize");
+        assert!(saved.contains(r#""port_names":["SMK-37 Pro"]"#), "{saved}");
+        assert!(!saved.contains("port_name\""), "legacy key must not be written: {saved}");
     }
 
     #[test]

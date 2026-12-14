@@ -180,14 +180,16 @@ pub struct SettingsAudioUi {
     pub supported_sample_rates: Vec<u32>,
 
     pub midi_port_names: Vec<String>,
-    pub midi_connected_port: Option<String>,
+    /// Мультипорт: имена портов, чей коннект сейчас жив.
+    pub midi_connected_ports: Vec<String>,
 
     pub show_settings: bool,
     #[cfg(not(target_os = "android"))]
     pub selected_host_idx: usize,
     pub selected_sample_rate: u32,
     pub selected_buffer_size: u32,
-    pub selected_midi_port: Option<String>,
+    /// Мультипорт: отмеченные чекбоксы портов.
+    pub ports_selected: Vec<String>,
     pub is_jack: bool,
 }
 
@@ -290,6 +292,8 @@ pub struct CoreStateUi {
     pub active_part: usize,
 
     pub on_midi_reconnect: Option<super::MidiReconnectFn>,
+    /// Убирает порт из слот-карты lib.rs (drop закрывает коннект).
+    pub on_midi_drop_port: Option<super::MidiDropPortFn>,
 
     /// Collapsed patch categories
     pub collapsed_categories: HashSet<String>,

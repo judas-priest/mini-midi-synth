@@ -47,6 +47,10 @@ use anyhow::Result;
 #[cfg(feature = "gui")]
 use midir::MidiInputConnection;
 
+/// Слот-карта подключённых MIDI-портов (мультипорт): одно имя = один коннект.
+#[cfg(feature = "gui")]
+type MidiSlotMap = Arc<Mutex<Vec<(String, MidiInputConnection<()>)>>>;
+
 /// Desktop entry point. The `mini_midi_synth` binary calls this; on Android
 /// the entry point is `android_main` instead (see `android_jni.rs`).
 #[cfg(not(target_os = "android"))]
@@ -143,8 +147,12 @@ pub fn run_gui(
             .expect("spawn audio-sink-watch");
     }
 
-    let midi_handle: Arc<Mutex<Option<MidiInputConnection<()>>>> =
-        Arc::new(Mutex::new(c.midi_conn.take()));
+    // Слот-карта подключённых портов (мультипорт): одно имя = один коннект.
+    // Несколько midir-колбэков делят Arc<Mutex<Producer>> MIDI-ринга —
+    // короткий blocking lock на НЕ-RT потоках (приемлемо); дроп событий
+    // бывает только при полном ринге и считается в CountingProducer.
+    let midi_handle: MidiSlotMap =
+        Arc::new(Mutex::new(std::mem::take(&mut c.midi_conns)));
 
     let midi_handle_cb = midi_handle.clone();
     let midi_tx_cb = c.midi_tx_shared.clone();
@@ -153,9 +161,20 @@ pub fn run_gui(
     let on_midi_reconnect = Box::new(move |port_name: &str| -> Result<(), String> {
         let new_conn = midi::connect_by_name(Some(port_name), 0, midi_tx_cb.clone(), note_state_cb.clone(), pad_state_cb.clone())
             .map_err(|e| e.to_string())?;
-        let mut handle = midi_handle_cb.lock().map_err(|e| e.to_string())?;
-        *handle = Some(new_conn);
+        let mut handles = midi_handle_cb.lock().map_err(|e| e.to_string())?;
+        // Diff add/replace: чекбокс-галочка второго порта не убивает первый.
+        match handles.iter_mut().find(|(n, _)| n == port_name) {
+            Some(slot) => slot.1 = new_conn, // reconnect существующего
+            None => handles.push((port_name.to_string(), new_conn)),
+        }
         Ok(())
+    });
+    let midi_drop_cb = midi_handle.clone();
+    let on_midi_drop_port = Box::new(move |port_name: &str| {
+        // Drop закрывает соединение (MidiInputConnection закрывает порт).
+        if let Ok(mut handles) = midi_drop_cb.lock() {
+            handles.retain(|(n, _)| n != port_name);
+        }
     });
 
     let make_part = |pidx: usize, en: bool, vol: f32, lo: u8, hi: u8,
@@ -174,7 +193,7 @@ pub fn run_gui(
     #[cfg(not(target_os = "android"))]
     let (window_w, window_h) = (c.config.ui.window_width, c.config.ui.window_height);
 
-    let mut app = gui::App::new(c, on_midi_reconnect, layer_a, layer_b, parts_extra);
+    let mut app = gui::App::new(c, on_midi_reconnect, on_midi_drop_port, layer_a, layer_b, parts_extra);
 
     app.load_edited_params(0);
     app.load_edited_params(1);

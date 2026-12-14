@@ -115,10 +115,10 @@ pub(crate) fn run_headless() -> Result<()> {
     // --- Print status ---
     eprintln!("[cli] mini_midi_synth running (headless)");
     eprintln!("[cli] Audio: {}Hz, buffer {}", c.actual_sr, c.config.audio.buffer_size);
-    if let Some(ref name) = c.midi_connected_name {
-        eprintln!("[cli] MIDI: {name}");
-    } else {
+    if c.midi_connected_names.is_empty() {
         eprintln!("[cli] MIDI: not connected");
+    } else {
+        eprintln!("[cli] MIDI: {}", c.midi_connected_names.join(" + "));
     }
     if let Some(patch) = c.patches.get(c.patch_idx) {
         eprintln!("[cli] Preset: {}", patch.name);
@@ -138,9 +138,12 @@ pub(crate) fn run_headless() -> Result<()> {
     let mut drum_playing = false;
 
     // --- Main loop: MIDI reconnect + Program Change + keyboard actions ---
-    let mut midi_handle: Option<MidiInputConnection<()>> = c.midi_conn.take();
+    // Headless держит ОДИН MIDI-коннект — первый выбранный порт
+    // (port_names[0]); мультипорт (клавиатура + футсвич одновременно) —
+    // GUI-only фича.
+    let mut midi_handle: Option<MidiInputConnection<()>> = c.midi_conns.into_iter().next().map(|(_, c)| c);
     let mut last_midi_check = std::time::Instant::now();
-    let mut current_midi_port: Option<String> = c.midi_connected_name.clone();
+    let mut current_midi_port: Option<String> = c.midi_connected_names.into_iter().next();
 
     loop {
         if SHUTDOWN.load(Ordering::SeqCst) {
@@ -208,9 +211,10 @@ pub(crate) fn run_headless() -> Result<()> {
             last_midi_check = std::time::Instant::now();
             if midi_handle.is_none() {
                 let ports = midi::list_ports().unwrap_or_default();
-                let target = c.config.midi.port_name.as_deref()
-                    .and_then(|name| find_midi_port(&ports, name))
-                    .or(if ports.is_empty() { None } else { Some(0) });
+                // Первый выбранный порт (см. коммент выше: CLI = один коннект).
+                // Fallback «Some(0)» удалён: пустой список = нет коннекта.
+                let target = c.config.midi.port_names.first()
+                    .and_then(|name| find_midi_port(&ports, name));
                 if let Some(idx) = target {
                     if let Ok(conn) = midi::connect(idx, c.midi_tx_shared.clone(), c.note_state.clone(), c.pad_state.clone()) {
                         let name = ports.get(idx).cloned().unwrap_or_default();

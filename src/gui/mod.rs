@@ -299,6 +299,8 @@ fn note_name(note: u8) -> String {
 }
 
 type MidiReconnectFn = Box<dyn FnMut(&str) -> Result<(), String>>;
+/// Убирает порт из слот-карты lib.rs (drop закрывает коннект).
+type MidiDropPortFn = Box<dyn Fn(&str)>;
 
 pub struct App {
     pub core_state_ui: CoreStateUi,
@@ -323,6 +325,7 @@ impl App {
     pub(crate) fn new(
         c: crate::init::CommonInit,
         on_midi_reconnect: MidiReconnectFn,
+        on_midi_drop_port: MidiDropPortFn,
         layer_a: PartState,
         layer_b: PartState,
         parts_extra: Vec<PartState>,
@@ -338,6 +341,7 @@ impl App {
                 parts: std::iter::once(layer_a).chain(std::iter::once(layer_b)).chain(parts_extra).collect(),
                 active_part: 0,
                 on_midi_reconnect: Some(on_midi_reconnect),
+                on_midi_drop_port: Some(on_midi_drop_port),
                 collapsed_categories: c.config.ui.collapsed_categories.iter().cloned().collect(),
                 feedback_rx: Some(c.feedback_rx),
                 cc_map: CcMap::from_config(&c.config),
@@ -383,13 +387,13 @@ impl App {
                 #[cfg(not(target_os = "android"))]
                 supported_sample_rates: c.supported_sr,
                 midi_port_names: c.midi_port_names,
-                midi_connected_port: c.midi_connected_name,
+                midi_connected_ports: c.midi_connected_names,
                 show_settings: false,
                 #[cfg(not(target_os = "android"))]
                 selected_host_idx: c.host_idx,
                 selected_sample_rate: c.config.audio.sample_rate,
                 selected_buffer_size: c.config.audio.buffer_size,
-                selected_midi_port: c.config.midi.port_name.clone(),
+                ports_selected: c.config.midi.port_names.clone(),
                 is_jack: c.is_jack,            },
             drum_seq_ui: DrumSeqUi {
                 show_drums: false,
@@ -853,10 +857,12 @@ impl eframe::App for App {
 
                 ui.separator();
 
-                let midi_status = self
-                    .settings_audio_ui.midi_connected_port
-                    .as_deref()
-                    .unwrap_or("(disconnected)");
+                // Мультипорт: подключённые порты через « + ».
+                let midi_status = if self.settings_audio_ui.midi_connected_ports.is_empty() {
+                    "(disconnected)".to_string()
+                } else {
+                    self.settings_audio_ui.midi_connected_ports.join(" + ")
+                };
                 ui.label(format!("MIDI: {midi_status}"));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

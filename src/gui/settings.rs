@@ -765,32 +765,31 @@ impl App {
                 ui.add_space(theme::SP_LG);
                 ui.heading("MIDI");
 
-                egui::Grid::new("midi_settings")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Port:");
-                        let current_label = self.settings_audio_ui.selected_midi_port.clone()
-                            .unwrap_or_else(|| "(none)".to_string());
-                        egui::ComboBox::from_id_salt("midi_port")
-                            .selected_text(&current_label)
-                            .width(280.0)
-                            .show_ui(ui, |ui| {
-                                let none_val: Option<String> = None;
-                                ui.selectable_value(&mut self.settings_audio_ui.selected_midi_port, none_val, "(none)");
-                                for name in &self.settings_audio_ui.midi_port_names {
-                                    ui.selectable_value(&mut self.settings_audio_ui.selected_midi_port, Some(name.clone()), name.as_str());
-                                }
-                            });
-                        ui.end_row();
-                    });
+                // Мультипорт: чекбокс-список всех входов — клавиатура и
+                // футсвич подключаются ОДНОВРЕМЕННО. Клик = toggle + apply.
+                ui.label("Ports:");
+                let ports = self.settings_audio_ui.midi_port_names.clone();
+                if ports.is_empty() {
+                    ui.colored_label(theme::TEXT_SECONDARY, "(no MIDI inputs found)");
+                }
+                for name in ports {
+                    let mut on = self.settings_audio_ui.ports_selected.contains(&name);
+                    if ui.checkbox(&mut on, &name).changed() {
+                        if on {
+                            self.settings_audio_ui.ports_selected.push(name.clone());
+                        } else {
+                            self.settings_audio_ui.ports_selected.retain(|p| *p != name);
+                        }
+                        self.apply_midi_changes();
+                    }
+                }
 
                 ui.horizontal(|ui| {
                     if ui.button("\u{21BB} Refresh").clicked() {
                         self.refresh_midi_ports();
                     }
                     if ui.button("Connect").clicked() {
-                        self.apply_midi();
+                        self.apply_midi_changes();
                     }
                 });
 
@@ -964,25 +963,38 @@ impl App {
         self.settings_audio_ui.show_settings = open;
     }
 
-    pub(super) fn apply_midi(&mut self) {
-        if let Some(port_name) = &self.settings_audio_ui.selected_midi_port {
-            let port_name = port_name.clone();
+    /// Diff по чекбоксам портов: новые выбранные — connect, убранные — drop
+    /// (замыкание удаляет коннект из слот-карты lib.rs). Итог пишется в
+    /// config.midi.port_names и зеркалится в midi_connected_ports.
+    pub(super) fn apply_midi_changes(&mut self) {
+        let selected = self.settings_audio_ui.ports_selected.clone();
+        let mut connected = self.settings_audio_ui.midi_connected_ports.clone();
+
+        // Убранные порты: закрыть их коннекты.
+        let removed: Vec<String> = connected.iter().filter(|c| !selected.contains(c)).cloned().collect();
+        for name in &removed {
+            if let Some(drop_port) = &self.core_state_ui.on_midi_drop_port {
+                drop_port(name);
+            }
+        }
+        connected.retain(|c| selected.contains(c));
+
+        // Новые порты: connect.
+        for name in &selected {
+            if connected.contains(name) { continue; }
             if let Some(reconnect) = &mut self.core_state_ui.on_midi_reconnect {
-                match reconnect(&port_name) {
+                match reconnect(name) {
                     Ok(()) => {
-                        self.settings_audio_ui.midi_connected_port = Some(port_name.clone());
-                        self.core_state_ui.config.midi.port_name = Some(port_name.clone());
-                        self.show_toast(format!("MIDI: {port_name}"), ToastKind::Success);
-                        self.snapshot_preset_and_mark_dirty();
+                        connected.push(name.clone());
+                        self.show_toast(format!("MIDI: {name}"), ToastKind::Success);
                     }
                     Err(e) => { self.show_toast(format!("MIDI error: {e}"), ToastKind::Error); }
                 }
             }
-        } else {
-            self.settings_audio_ui.midi_connected_port = None;
-            self.core_state_ui.config.midi.port_name = None;
-            self.show_toast("MIDI disconnected", ToastKind::Info);
-            self.snapshot_preset_and_mark_dirty();
         }
+
+        self.settings_audio_ui.midi_connected_ports = connected;
+        self.core_state_ui.config.midi.port_names = selected;
+        self.snapshot_preset_and_mark_dirty();
     }
 }
