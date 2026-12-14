@@ -305,6 +305,13 @@ pub struct SynthEngine {
     /// ControlEvent::SetFootswitchActions (config на GUI-потоке, читать
     /// оттуда с RT нельзя). Индексы = CC 80-83, значения — FS_*-id.
     fs_actions: [u8; 4],
+    /// Счётчик проигранных сэмплов (RT-время для tap tempo; Instant на RT
+    /// не нужен — счётчик детерминирован в тестах).
+    samples_played: u64,
+    /// Позиция предыдущего тапа (samples_played на момент нажатия).
+    tap_last: u64,
+    /// Первый тап серии получен (второй тап задаёт BPM).
+    tap_armed: bool,
 }
 
 mod cached_fx;
@@ -400,6 +407,9 @@ impl SynthEngine {
             seq_drum_active: 0,
             // Дефолт раскладки: A=Rec, B=Tap Tempo, C=Oct Down, D=Oct Up.
             fs_actions: [FS_REC, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP],
+            samples_played: 0,
+            tap_last: 0,
+            tap_armed: false,
         }
     }
 
@@ -793,6 +803,26 @@ impl SynthEngine {
             let next = (cur as i16 + delta).clamp(-24, 24) as i8;
             // handle_control #[must_use]: возврат (RT-путь) игнорируем явно.
             let _ = self.handle_control(ControlEvent::SetPartTranspose { part, semitones: next });
+        }
+    }
+
+    /// Tap tempo футсвичом: интервал двух последних тапов → BPM
+    /// (юзер 2026-12-04). Вне [0.2, 2.0] c — сброс серии. Запись — только
+    /// sequencer.bpm (SSOT, как BPM-слайдер): LFO/Arp/лупер наследуют
+    /// per-block; GUI-поле BPM отстаёт до касания слайдера — accepted.
+    fn footswitch_tap_tempo(&mut self) {
+        let now = self.samples_played;
+        let prev = self.tap_last;
+        self.tap_last = now;
+        if self.tap_armed {
+            let sec = now.saturating_sub(prev) as f32 / self.sample_rate;
+            if (0.2..=2.0).contains(&sec) {
+                self.drum_engine.sequencer.bpm = 60.0 / sec;
+            } else {
+                self.tap_armed = false; // серия сброшена (мимо ритма)
+            }
+        } else {
+            self.tap_armed = true;
         }
     }
 
@@ -1242,9 +1272,10 @@ impl SynthEngine {
                         let action = if cc == 84 { FS_NOOP } else { self.fs_actions[(cc - 80) as usize] };
                         match action {
                             FS_REC => self.master_toggle_record(),
+                            FS_TAP_TEMPO => self.footswitch_tap_tempo(),
                             FS_OCT_DOWN => self.footswitch_transpose(-12),
                             FS_OCT_UP => self.footswitch_transpose(12),
-                            _ => {} // TAP_TEMPO — Task 3; MUTE — Task 4; NOOP — заглушка
+                            _ => {} // MUTE — Task 4; NOOP — заглушка
                         }
                     }
                     return;
@@ -2230,6 +2261,8 @@ impl SynthEngine {
     /// mod matrix, effect params) happen once per block for efficiency.
     pub fn tick_block(&mut self, buf_l: &mut [f32], buf_r: &mut [f32]) {
         let block_len = buf_l.len();
+        // RT-время для tap tempo футсвича (samples-счётчик, не Instant).
+        self.samples_played += block_len as u64;
 
         // --- Control rate (once per block) ---
         let at_alpha = 1.0 - (-(block_len as f32) / (0.010 * self.sample_rate)).exp();

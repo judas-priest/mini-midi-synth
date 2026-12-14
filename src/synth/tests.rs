@@ -2406,3 +2406,41 @@ fn fs_set_footswitch_actions_swaps_action() {
     assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0,
         "remapped CC80 must not arm recording");
 }
+
+#[test]
+fn fs_cc81_tap_tempo_intervals() {
+    let mut e = SynthEngine::new(FS_SR);
+    let bpm0 = e.drum_engine.sequencer.bpm;
+    // Тап 1: серия armed, BPM не меняется.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!((e.drum_engine.sequencer.bpm - bpm0).abs() < 1e-6);
+    // 0.5 c (24000 сэмплов = 375 блоков по 64) → bpm ≈ 120.
+    fs_run(&mut e, 375);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    let bpm_half = e.drum_engine.sequencer.bpm;
+    assert!((bpm_half - 120.0).abs() < 1.0, "0.5s interval → ~120 BPM, got {bpm_half}");
+    // Третий тап через 1.0 c от второго → bpm ≈ 60.
+    fs_run(&mut e, 750);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    let bpm_one = e.drum_engine.sequencer.bpm;
+    assert!((bpm_one - 60.0).abs() < 1.0, "1.0s interval → ~60 BPM, got {bpm_one}");
+    // Тап через 5 c — вне [0.2, 2.0] c: серия сброшена, BPM не изменился.
+    fs_run(&mut e, 3750);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!((e.drum_engine.sequencer.bpm - bpm_one).abs() < 1e-6, "out-of-range tap must reset, not set");
+    // Следующий одиночный тап после сброса — снова только armed.
+    fs_run(&mut e, 375);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!((e.drum_engine.sequencer.bpm - bpm_one).abs() < 1e-6, "first tap of a new series is a no-op");
+}
+
+#[test]
+fn fs_cc81_tap_release_is_noop() {
+    let mut e = SynthEngine::new(FS_SR);
+    let bpm0 = e.drum_engine.sequencer.bpm;
+    fs_run(&mut e, 375);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 0 });
+    fs_run(&mut e, 375);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 0 });
+    assert!((e.drum_engine.sequencer.bpm - bpm0).abs() < 1e-6, "releases must not feed tap tempo");
+}
