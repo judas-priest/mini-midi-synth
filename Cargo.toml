@@ -55,6 +55,7 @@ harness = false
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.15", features = ["jack"] }
 libc = "0.2"
+alsa = "0.9"
 
 # Android-only
 [target.'cfg(target_os = "android")'.dependencies]

@@ -1977,6 +1977,7 @@ dependencies = [
 name = "mini_midi_synth"
 version = "0.1.0"
 dependencies = [
+ "alsa",
  "android_logger",
  "anyhow",
  "assert_no_alloc",

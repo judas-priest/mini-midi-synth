@@ -255,7 +255,16 @@ pub fn check_smf_header(data: &[u8]) -> Result<(), &'static str> {
 
 /// List available MIDI input ports.
 pub fn list_ports() -> Result<Vec<String>> {
-    let midi_in = MidiInput::new("mini_midi_synth_list")?;
+    // Один клиент на процесс: MidiInput::new регистрирует ALSA-клиент, и
+    // temp-клиент на каждый вызов broadcast'ит announce-события (петля для
+    // announce-подписчика). MidiInput: !Sync (alsa Seq содержит Cell) —
+    // поэтому Mutex; poisoned → данные живы (только enumeration), берем.
+    static LIST_IN: std::sync::OnceLock<std::sync::Mutex<MidiInput>> =
+        std::sync::OnceLock::new();
+    let midi_in = LIST_IN.get_or_init(|| {
+        Mutex::new(MidiInput::new("mini_midi_synth_list").expect("MidiInput::new failed"))
+    });
+    let midi_in = midi_in.lock().unwrap_or_else(|e| e.into_inner());
     let ports = midi_in.ports();
     let names: Vec<String> = ports
         .iter()
@@ -319,4 +328,66 @@ pub fn connect_by_name(
         .map_err(|e| anyhow::anyhow!("MIDI connect failed: {e}"))?;
 
     Ok(conn)
+}
+
+/// Нить-подписчик ALSA announce (client 0, port 1): ядро шлёт события при
+/// появлении/уходе ЛЮБОГО sequencer-клиента (USB-MIDI, BT-MIDI от bluetoothd,
+/// виртуальные порты). Каждое событие hotplug → сигнал в GUI-канал.
+/// Канон вместо опроса list_ports (a2jmidid, PipeWire a2j так же).
+/// Петля самособытий: события от СВОЕГО клиента игнорируются (source ==
+/// own client). Умерший seq-клиент: пересоздать подписку (2 с backoff).
+/// GUI-канал умер (приложение закрывается) — send игнорируется.
+#[cfg(target_os = "linux")]
+pub fn spawn_announce_watcher(tx: std::sync::mpsc::Sender<()>) {
+    // NOTE: PortCap/PortType живут в alsa::seq (не в корне крейта) в 0.9.1.
+    use alsa::{
+        Direction, Seq,
+        seq::{self, PortCap, PortType},
+    };
+
+    std::thread::Builder::new()
+        .name("midi-announce".into())
+        .spawn(move || loop {
+            let seq = Seq::open(None, Some(Direction::Capture), false).and_then(|seq| {
+                let client = seq.client_id()?;
+                let port = seq.create_simple_port(
+                    c"mini_midi_synth announce",
+                    PortCap::WRITE | PortCap::SUBS_WRITE,
+                    PortType::MIDI_GENERIC,
+                )?;
+                let subs = seq::PortSubscribe::empty()?;
+                subs.set_sender(seq::Addr::system_announce());
+                subs.set_dest(seq::Addr { client, port });
+                seq.subscribe_port(&subs)?;
+                Ok((seq, client))
+            });
+            let (seq, own_client) = match seq {
+                Ok(pair) => pair,
+                Err(_) => {
+                    // Нет /dev/snd/seq и т.п.: GUI живёт на фолбэк-таймере.
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    continue;
+                }
+            };
+            // Секвенсор умер (Err) — выход во внешний loop: пересоздать подписку.
+            while let Ok(ev) = seq.input().event_input() {
+                use alsa::seq::EventType::*;
+                // Фильтр самособытий: клиент события в ДАННЫХ
+                // (data.addr), не в source — source announce-событий
+                // всегда (0, 1).
+                if let Some(a) = ev.get_data::<seq::Addr>() {
+                    if a.client == own_client {
+                        continue;
+                    }
+                }
+                if matches!(
+                    ev.get_type(),
+                    ClientStart | ClientChange | ClientExit
+                        | PortStart | PortExit | PortChange
+                ) {
+                    tx.send(()).ok();
+                }
+            }
+        })
+        .ok();
 }
