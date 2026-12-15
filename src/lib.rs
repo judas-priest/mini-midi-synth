@@ -198,7 +198,18 @@ pub fn run_gui(
     #[cfg(not(target_os = "android"))]
     let (window_w, window_h) = (c.config.ui.window_width, c.config.ui.window_height);
 
-    let mut app = gui::App::new(c, on_midi_reconnect, on_midi_drop_port, layer_a, layer_b, parts_extra);
+    // MIDI hotplug: announce-нить ядра → GUI-канал (linux; на Android AMidi
+    // и порт-списка нет — канал None, update() живёт на пустой ветке).
+    #[cfg(target_os = "linux")]
+    let midi_hotplug_rx = {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        midi::spawn_announce_watcher(tx);
+        Some(rx)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let midi_hotplug_rx: Option<std::sync::mpsc::Receiver<()>> = None;
+
+    let mut app = gui::App::new(c, on_midi_reconnect, on_midi_drop_port, layer_a, layer_b, parts_extra, midi_hotplug_rx);
 
     app.load_edited_params(0);
     app.load_edited_params(1);

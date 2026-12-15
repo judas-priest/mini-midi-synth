@@ -1089,7 +1089,7 @@ impl App {
     /// MIDI hotplug: порт пропал из системы (BT-разрыв) — коннект midir
     /// мёртв, закрыть его слот; ВЫБРАННЫЙ юзером порт вернулся — реконнект
     /// по имени (без хардкода: список выбранных живёт в
-    /// config.midi.port_names). Вызывается раз в секунду из update.
+    /// config.midi.port_names). Вызывается при announce-событиях ядра + фолбэк раз в 10 с из update.
     pub(super) fn midi_hotplug_check(&mut self) {
         let Ok(ports) = midi::list_ports() else { return };
         let connected = self.settings_audio_ui.midi_connected_ports.clone();

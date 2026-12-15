@@ -329,6 +329,7 @@ impl App {
         layer_a: PartState,
         layer_b: PartState,
         parts_extra: Vec<PartState>,
+        midi_hotplug_rx: Option<std::sync::mpsc::Receiver<()>>,
     ) -> Self {
         let mut app = Self {
             core_state_ui: CoreStateUi {
@@ -389,6 +390,7 @@ impl App {
                 midi_port_names: c.midi_port_names,
                 midi_connected_ports: c.midi_connected_names,
                 midi_poll_last: None,
+                midi_hotplug_rx,
                 show_settings: false,
                 #[cfg(not(target_os = "android"))]
                 selected_host_idx: c.host_idx,
@@ -654,15 +656,24 @@ impl eframe::App for App {
             }
         }
 
-        // MIDI hotplug (BT-футсвич): линк рвётся на секунду — ALSA-порт
-        // исчезает и коннект midir умирает; BlueZ восстанавливает линк, но
-        // приложение молча теряет кнопки. Раз в секунду: пропавший порт =
-        // закрыть мёртвый коннект; вернувшийся ВЫБРАННЫЙ = реконнект по
-        // имени. GUI-поток, аудио не затронуто.
-        #[cfg(not(target_os = "android"))]
-        if self.settings_audio_ui.midi_poll_last.map(|t| now.duration_since(t) >= Duration::from_secs(1)).unwrap_or(true) {
-            self.settings_audio_ui.midi_poll_last = Some(now);
-            self.midi_hotplug_check();
+        // MIDI hotplug: событийно. Announce-нить (midi.rs) шлёт сигнал на
+        // каждое CLIENT/PORT событие ядра; пачка событий = один rescan за
+        // кадр. Фолбэк 10 с — если announce-нить не поднялась (нет /dev/snd).
+        // Пропавший порт = закрыть мёртвый коннект; вернувшийся ВЫБРАННЫЙ =
+        // реконнект по имени. GUI-поток, аудио не затронуто.
+        #[cfg(target_os = "linux")]
+        {
+            let mut hotplug = false;
+            if let Some(rx) = &self.settings_audio_ui.midi_hotplug_rx {
+                while rx.try_recv().is_ok() { hotplug = true; }
+            }
+            let fallback_due = self.settings_audio_ui.midi_poll_last
+                .map(|t| now.duration_since(t) >= Duration::from_secs(10))
+                .unwrap_or(true);
+            if hotplug || fallback_due {
+                self.settings_audio_ui.midi_poll_last = Some(now);
+                self.midi_hotplug_check();
+            }
         }
 
         // Drain feedback from audio thread
