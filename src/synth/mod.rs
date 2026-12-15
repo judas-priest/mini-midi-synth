@@ -1272,7 +1272,10 @@ impl SynthEngine {
                 // проглатывается без действия.
                 if (80..=84).contains(&cc) {
                     if value >= 64 {
-                        let action = if cc == 84 { FS_NOOP } else { self.fs_actions[(cc - 80) as usize] };
+                        // CC84 = комбо C+D, ЖЁСТКО fs-mute (не слот раскладки;
+                        // FS_NOOP тут оставался незакрытой заглушкой Task 2 —
+                        // review blocking).
+                        let action = if cc == 84 { FS_MUTE } else { self.fs_actions[(cc - 80) as usize] };
                         match action {
                             FS_REC => self.master_toggle_record(),
                             FS_TAP_TEMPO => self.footswitch_tap_tempo(),

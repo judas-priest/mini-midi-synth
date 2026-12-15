@@ -2380,7 +2380,7 @@ fn fs_cc79_reaches_cc_map_not_intercepted() {
 }
 
 #[test]
-fn fs_cc84_noop_and_ch9_guarded() {
+fn fs_ch9_guarded_from_footswitch_ccs() {
     let mut e = SynthEngine::new(FS_SR);
     let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
     let _ = e.handle_control(ControlEvent::MasterPlay);
@@ -2388,10 +2388,49 @@ fn fs_cc84_noop_and_ch9_guarded() {
     // Негатив: drum-канал (ch9) не управляет — гвард ch9 раньше перехвата.
     e.handle_event(MidiEvent::ControlChange { channel: 9, cc: 80, value: 127 });
     assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0);
-    // CC84 press — заглушка Noop до Task 4 (fs-mute): состояние не трогает.
+    e.handle_event(MidiEvent::ControlChange { channel: 9, cc: 84, value: 127 });
+    assert!(!e.parts[0].fs_mute, "ch9 CC84 must not toggle fs_mute");
+}
+
+#[test]
+fn fs_cc84_toggles_fs_mute() {
+    // Спека (комбо C+D, CC84): press → mute с естественным затуханием,
+    // снова → unmute. CC84 жёстко = FS_MUTE, слот раскладки не читается.
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::SetPartNoteMode { part: 0, mode: NOTE_MODE_BASS });
+    // Негатив: до комбо нота звучит.
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing()));
+    // CC84 press → fs_mute on: звучащий голос в release, новые ноты гейтятся.
     e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 84, value: 127 });
-    assert_eq!(e.parts[0].transpose, 0);
-    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(e.parts[0].fs_mute, "CC84 press must enable fs_mute");
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && v.is_releasing()),
+        "sounding voice must decay naturally"
+    );
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 62, velocity: 100 });
+    assert!(
+        !e.parts[0].voices.iter().any(|v| v.active && v.note == 62 && !v.is_releasing()),
+        "new notes must be gated while muted"
+    );
+    // CC84 press снова → off: новые ноты звучат.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 84, value: 127 });
+    assert!(!e.parts[0].fs_mute, "CC84 press again must unmute");
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // снять BASS-latch
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 64, velocity: 100 });
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && v.note == 64 && !v.is_releasing()),
+        "after unmute new notes must sound"
+    );
+    // Per-part: комбо мутирует ТОЛЬКО активный парт.
+    let _ = e.handle_control(ControlEvent::SetPartNoteMode { part: 1, mode: NOTE_MODE_BASS });
+    e.active_part.store(1, std::sync::atomic::Ordering::Relaxed);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 84, value: 127 });
+    assert!(e.parts[1].fs_mute, "active part muted");
+    assert!(!e.parts[0].fs_mute, "other part untouched");
+    // CC84 release (v0) — no-op.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 84, value: 0 });
+    assert!(e.parts[1].fs_mute, "release must not toggle");
 }
 
 #[test]
