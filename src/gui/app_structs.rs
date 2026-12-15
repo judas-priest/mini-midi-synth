@@ -189,6 +189,8 @@ pub struct SettingsAudioUi {
     pub midi_port_names: Vec<String>,
     /// Мультипорт: имена портов, чей коннект сейчас жив.
     pub midi_connected_ports: Vec<String>,
+    /// MIDI hotplug: время последнего поллинга list_ports (раз в 1 с).
+    pub midi_poll_last: Option<std::time::Instant>,
 
     pub show_settings: bool,
     #[cfg(not(target_os = "android"))]

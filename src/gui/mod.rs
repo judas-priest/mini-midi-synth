@@ -388,6 +388,7 @@ impl App {
                 supported_sample_rates: c.supported_sr,
                 midi_port_names: c.midi_port_names,
                 midi_connected_ports: c.midi_connected_names,
+                midi_poll_last: None,
                 show_settings: false,
                 #[cfg(not(target_os = "android"))]
                 selected_host_idx: c.host_idx,
@@ -651,6 +652,17 @@ impl eframe::App for App {
                     }
                 }
             }
+        }
+
+        // MIDI hotplug (BT-футсвич): линк рвётся на секунду — ALSA-порт
+        // исчезает и коннект midir умирает; BlueZ восстанавливает линк, но
+        // приложение молча теряет кнопки. Раз в секунду: пропавший порт =
+        // закрыть мёртвый коннект; вернувшийся ВЫБРАННЫЙ = реконнект по
+        // имени. GUI-поток, аудио не затронуто.
+        #[cfg(not(target_os = "android"))]
+        if self.settings_audio_ui.midi_poll_last.map(|t| now.duration_since(t) >= Duration::from_secs(1)).unwrap_or(true) {
+            self.settings_audio_ui.midi_poll_last = Some(now);
+            self.midi_hotplug_check();
         }
 
         // Drain feedback from audio thread

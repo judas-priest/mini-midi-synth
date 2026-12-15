@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use eframe::egui;
 
 use crate::preset::{self, Patch};
+use crate::midi;
 use crate::synth::{ControlEvent, ParamFeedback, PatchParams};
 use super::{App, ToastKind, BUFFER_SIZES, buffer_label, scan_sf2_files, sf2_dir, theme};
 use super::keyboard::{PAD_BOT_NOTES, PAD_TOP_NOTES};
@@ -1083,5 +1084,32 @@ impl App {
         self.settings_audio_ui.midi_connected_ports = connected;
         self.core_state_ui.config.midi.port_names = selected;
         self.snapshot_preset_and_mark_dirty();
+    }
+
+    /// MIDI hotplug: порт пропал из системы (BT-разрыв) — коннект midir
+    /// мёртв, закрыть его слот; ВЫБРАННЫЙ юзером порт вернулся — реконнект
+    /// по имени (без хардкода: список выбранных живёт в
+    /// config.midi.port_names). Вызывается раз в секунду из update.
+    pub(super) fn midi_hotplug_check(&mut self) {
+        let Ok(ports) = midi::list_ports() else { return };
+        let connected = self.settings_audio_ui.midi_connected_ports.clone();
+        let gone: Vec<String> = connected.iter().filter(|c| !ports.contains(*c)).cloned().collect();
+        for name in &gone {
+            if let Some(drop_port) = &self.core_state_ui.on_midi_drop_port {
+                drop_port(name);
+            }
+        }
+        self.settings_audio_ui.midi_connected_ports.retain(|c| ports.contains(c));
+        let selected = self.core_state_ui.config.midi.port_names.clone();
+        for name in selected {
+            if !ports.contains(&name) { continue; }
+            if self.settings_audio_ui.midi_connected_ports.contains(&name) { continue; }
+            if let Some(reconnect) = &mut self.core_state_ui.on_midi_reconnect {
+                if reconnect(&name).is_ok() {
+                    self.settings_audio_ui.midi_connected_ports.push(name.clone());
+                    self.show_toast(format!("MIDI: {name}"), ToastKind::Success);
+                }
+            }
+        }
     }
 }
