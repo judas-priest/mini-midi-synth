@@ -2280,7 +2280,7 @@ fn program_change_applies_macros_and_arp() {
     assert_eq!(e.parts[0].params.arp_gate, 0.8, "PC must swap part params");
 }
 
-// ── Footswitch CC 80-84 (plan 2026-12-04-footswitch) ──────────────────
+// ── Footswitch CC 80-83 + A+B overlap mute (plan 2026-12-04-footswitch) ──
 
 const FS_SR: f32 = 48_000.0;
 const FS_BLOCK: usize = 64;
@@ -2388,49 +2388,77 @@ fn fs_ch9_guarded_from_footswitch_ccs() {
     // Негатив: drum-канал (ch9) не управляет — гвард ch9 раньше перехвата.
     e.handle_event(MidiEvent::ControlChange { channel: 9, cc: 80, value: 127 });
     assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0);
+    // CC84 больше не действие (mute = A+B overlap) — и на ch9 тем более.
     e.handle_event(MidiEvent::ControlChange { channel: 9, cc: 84, value: 127 });
     assert!(!e.parts[0].fs_mute, "ch9 CC84 must not toggle fs_mute");
 }
 
 #[test]
-fn fs_cc84_toggles_fs_mute() {
-    // Спека (комбо C+D, CC84): press → mute с естественным затуханием,
-    // снова → unmute. CC84 жёстко = FS_MUTE, слот раскладки не читается.
+fn fs_ab_overlap_toggles_mute_and_reverts_rec() {
+    // Спека (юзер-решение 2026-12-04): B press ПОКА A держится = mute
+    // toggle + откат REC, вызванного этим же нажатием A.
     let mut e = SynthEngine::new(FS_SR);
-    let _ = e.handle_control(ControlEvent::SetPartNoteMode { part: 0, mode: NOTE_MODE_BASS });
-    // Негатив: до комбо нота звучит.
-    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
-    assert!(e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing()));
-    // CC84 press → fs_mute on: звучащий голос в release, новые ноты гейтятся.
-    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 84, value: 127 });
-    assert!(e.parts[0].fs_mute, "CC84 press must enable fs_mute");
-    assert!(
-        e.parts[0].voices.iter().any(|v| v.active && v.is_releasing()),
-        "sounding voice must decay naturally"
-    );
-    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 62, velocity: 100 });
-    assert!(
-        !e.parts[0].voices.iter().any(|v| v.active && v.note == 62 && !v.is_releasing()),
-        "new notes must be gated while muted"
-    );
-    // CC84 press снова → off: новые ноты звучат.
-    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 84, value: 127 });
-    assert!(!e.parts[0].fs_mute, "CC84 press again must unmute");
-    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // снять BASS-latch
-    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 64, velocity: 100 });
-    assert!(
-        e.parts[0].voices.iter().any(|v| v.active && v.note == 64 && !v.is_releasing()),
-        "after unmute new notes must sound"
-    );
-    // Per-part: комбо мутирует ТОЛЬКО активный парт.
-    let _ = e.handle_control(ControlEvent::SetPartNoteMode { part: 1, mode: NOTE_MODE_BASS });
-    e.active_part.store(1, std::sync::atomic::Ordering::Relaxed);
-    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 84, value: 127 });
-    assert!(e.parts[1].fs_mute, "active part muted");
-    assert!(!e.parts[0].fs_mute, "other part untouched");
-    // CC84 release (v0) — no-op.
-    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 84, value: 0 });
-    assert!(e.parts[1].fs_mute, "release must not toggle");
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(5));
+    // A press → quantized REC arm (дефолтная раскладка).
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1,
+        "A press arms REC");
+    // B press, пока A держится → mute on, REC откачен.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!(e.parts[0].fs_mute, "overlap must toggle fs_mute on");
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0,
+        "REC armed by this A press must be reverted");
+    // Release в обратном порядке — mute и REC не трогаются.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 0 });
+    assert!(e.parts[0].fs_mute, "release must not toggle mute");
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0);
+    // Повторный overlap → unmute; REC снова армится и откатывается.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!(!e.parts[0].fs_mute, "second overlap must unmute");
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0,
+        "second overlap must revert REC again");
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 0 });
+}
+
+#[test]
+fn fs_single_a_is_rec_only() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(5));
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1,
+        "A press alone arms REC");
+    assert!(!e.parts[0].fs_mute, "mute must not engage on a plain A press");
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 });
+    // B press уже ПОСЛЕ отпускания A — это не overlap.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!(!e.parts[0].fs_mute, "B after A release must not mute");
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1,
+        "armed REC untouched");
+}
+
+#[test]
+fn fs_single_b_is_tap_only() {
+    let mut e = SynthEngine::new(FS_SR);
+    let bpm0 = e.drum_engine.sequencer.bpm;
+    // Тап 1 (A отпущена): серия armed, BPM не меняется, mute не трогается.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!(!e.parts[0].fs_mute, "B press with A up must not mute");
+    assert!((e.drum_engine.sequencer.bpm - bpm0).abs() < 1e-6);
+    // 0.5 c (375 блоков по 64) → второй тап задаёт ~120 BPM.
+    fs_run(&mut e, 375);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    let bpm = e.drum_engine.sequencer.bpm;
+    assert!((bpm - 120.0).abs() < 1.0, "two taps = tap tempo, got {bpm}");
+    assert!(!e.parts[0].fs_mute);
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0,
+        "tap must not touch REC");
 }
 
 #[test]

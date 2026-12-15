@@ -824,7 +824,7 @@ impl App {
 
                 ui.add_space(theme::SP_SM);
                 // Footswitch (M-Vave Chocolate Plus): 4 dropdown'а A-D
-                // (CC 80-83); Mute = комбо C+D (CC84), фиксирован. Смена =
+                // (CC 80-83); Mute = A+B overlap, фиксирован. Смена =
                 // config + push RT-копии + persist.
                 ui.heading("Footswitch");
                 let mut acts = self.core_state_ui.config.ui.footswitch_actions.clone();
@@ -851,7 +851,7 @@ impl App {
                             ui.end_row();
                         }
                     });
-                ui.colored_label(theme::TEXT_SECONDARY, "Mute (natural decay) = combo C+D (CC84)");
+                ui.colored_label(theme::TEXT_SECONDARY, "Mute (natural decay) = A+B overlap (press B while A held)");
                 if acts_changed {
                     self.core_state_ui.config.ui.footswitch_actions = acts;
                     let ids = crate::config::footswitch_action_ids(&self.core_state_ui.config.ui);

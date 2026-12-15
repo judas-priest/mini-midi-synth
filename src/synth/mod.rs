@@ -305,6 +305,14 @@ pub struct SynthEngine {
     /// ControlEvent::SetFootswitchActions (config на GUI-потоке, читать
     /// оттуда с RT нельзя). Индексы = CC 80-83, значения — FS_*-id.
     fs_actions: [u8; 4],
+    /// Mute = A+B overlap (юзер-решение 2026-12-04): механически
+    /// одновременных нажатий не бывает, детект = B нажата ПОКА A держится.
+    /// held-трекинг по press (v>=64) / release (v<64).
+    fs_a_held: bool,
+    fs_b_held: bool,
+    /// Последний A-пресс выполнил FS_REC (arm/close). Нужен для отката REC
+    /// при overlap-муте: если A переназначен — откатывать нечего.
+    fs_a_fired_rec: bool,
     /// Счётчик проигранных сэмплов (RT-время для tap tempo; Instant на RT
     /// не нужен — счётчик детерминирован в тестах).
     samples_played: u64,
@@ -407,6 +415,9 @@ impl SynthEngine {
             seq_drum_active: 0,
             // Дефолт раскладки: A=Rec, B=Tap Tempo, C=Oct Down, D=Oct Up.
             fs_actions: [FS_REC, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP],
+            fs_a_held: false,
+            fs_b_held: false,
+            fs_a_fired_rec: false,
             samples_played: 0,
             tap_last: 0,
             tap_armed: false,
@@ -813,6 +824,30 @@ impl SynthEngine {
     /// (юзер 2026-12-04). Вне [0.2, 2.0] c — сброс серии. Запись — только
     /// sequencer.bpm (SSOT, как BPM-слайдер): LFO/Arp/лупер наследуют
     /// per-block; GUI-поле BPM отстаёт до касания слайдера — accepted.
+    /// Выполнить действие слота раскладки (0..4 = CC80..83).
+    fn fs_run_action(&mut self, slot: usize) {
+        match self.fs_actions[slot] {
+            FS_REC => self.master_toggle_record(),
+            FS_TAP_TEMPO => self.footswitch_tap_tempo(),
+            FS_OCT_DOWN => self.footswitch_transpose(-12),
+            FS_OCT_UP => self.footswitch_transpose(12),
+            FS_MUTE => self.fs_toggle_mute(),
+            _ => {} // NOOP — незанятый слот
+        }
+    }
+
+    /// fs-mute активного парта: звучащие голоса в release + сэмплер
+    /// part_all_notes_off (естественное затухание), новые ноты гейтятся
+    /// в route_note_on. split-логика не нужна: parts и sampler — разные
+    /// поля, borrows disjoint.
+    fn fs_toggle_mute(&mut self) {
+        let part = self.active_part.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        if let Some(p) = self.parts.get_mut(part) {
+            let on = !p.fs_mute;
+            p.set_fs_mute(&mut self.sampler, part, on);
+        }
+    }
+
     fn footswitch_tap_tempo(&mut self) {
         let now = self.samples_played;
         let prev = self.tap_last;
@@ -1265,32 +1300,63 @@ impl SynthEngine {
                 // Принятый side-effect: channel-9 CC исчезают из CcReceived
                 // GUI-фидбека — осознанно (CC-learn на drum-канале не фича).
                 if channel == 9 { return; }
-                // FootCtrlPlus (юзер 2026-12-04): CC 80-83 — действия ногой,
-                // CC84 — combo mute (Task 4 fs-mute). Перехват ДО
-                // cc_map/learn/CC1-4 (CC80-83 как mod-источники отключены —
-                // намеренно). press (value>=64) = действие, release (v0)
-                // проглатывается без действия.
-                if (80..=84).contains(&cc) {
-                    if value >= 64 {
-                        // CC84 = комбо C+D, ЖЁСТКО fs-mute (не слот раскладки;
-                        // FS_NOOP тут оставался незакрытой заглушкой Task 2 —
-                        // review blocking).
-                        let action = if cc == 84 { FS_MUTE } else { self.fs_actions[(cc - 80) as usize] };
-                        match action {
-                            FS_REC => self.master_toggle_record(),
-                            FS_TAP_TEMPO => self.footswitch_tap_tempo(),
-                            FS_OCT_DOWN => self.footswitch_transpose(-12),
-                            FS_OCT_UP => self.footswitch_transpose(12),
-                            FS_MUTE => {
-                                // split-логика не нужна: parts и sampler —
-                                // разные поля, borrows disjoint.
-                                let part = self.active_part.load(std::sync::atomic::Ordering::Relaxed) as usize;
-                                if let Some(p) = self.parts.get_mut(part) {
-                                    let on = !p.fs_mute;
-                                    p.set_fs_mute(&mut self.sampler, part, on);
+                // FootCtrlPlus (юзер 2026-12-04): CC 80-83 — действия ногой.
+                // Mute = A+B overlap (юзер-решение 2026-12-04: без комбо CC84
+                // в приложении M-Vave; механически одновременных нажатий не
+                // бывает — детект = B нажата ПОКА A держится). CC84 больше НЕ
+                // перехватывается — уходит в cc_map (юзер может легально
+                // забиндить CC84 в параметр). Перехват ДО cc_map/learn/CC1-4
+                // (CC80-83 как mod-источники отключены — намеренно). press
+                // (value>=64) = действие, release — только held-трекинг.
+                if (80..=83).contains(&cc) {
+                    let press = value >= 64;
+                    match cc {
+                        80 => {
+                            if press {
+                                if self.fs_b_held {
+                                    // A при зажатой B = mute; назначенное
+                                    // действие НЕ выполняется. Если A-пресс
+                                    // успел армить REC — откат вторым toggle.
+                                    self.fs_toggle_mute();
+                                    if self.fs_a_fired_rec {
+                                        self.master_toggle_record();
+                                        self.fs_a_fired_rec = false;
+                                    }
+                                } else {
+                                    // Откат REC возможен только если этот
+                                    // пресс реально выполнял FS_REC.
+                                    if self.fs_actions[0] == FS_REC { self.fs_a_fired_rec = true; }
+                                    self.fs_run_action(0);
+                                }
+                            } else {
+                                self.fs_a_fired_rec = false;
+                            }
+                            self.fs_a_held = press;
+                        }
+                        81 => {
+                            if press {
+                                if self.fs_a_held {
+                                    // B при зажатой A = mute, tap не
+                                    // выполняется; REC, арченный этим же
+                                    // A-прессом, откатывается. Цена
+                                    // случайного A-пресса: если граница
+                                    // паттерна успела пройти между нажатиями,
+                                    // quantized close ставит finish_pending —
+                                    // пустой луп закроется на следующей
+                                    // границе (осознанный компромисс).
+                                    self.fs_toggle_mute();
+                                    if self.fs_a_fired_rec {
+                                        self.master_toggle_record();
+                                        self.fs_a_fired_rec = false;
+                                    }
+                                } else {
+                                    self.fs_run_action(1);
                                 }
                             }
-                            _ => {} // NOOP — незанятый слот / CC84 до назначения
+                            self.fs_b_held = press;
+                        }
+                        _ => {
+                            if press { self.fs_run_action((cc - 80) as usize); }
                         }
                     }
                     return;

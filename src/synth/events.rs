@@ -73,7 +73,8 @@ pub const NOTE_MODE_POLY: u8 = 0;
 pub const NOTE_MODE_BASS: u8 = 1;
 pub const NOTE_MODE_ROOT: u8 = 2;
 
-/// Действия кнопок футсвича M-Vave Chocolate Plus (CC 80-83 + комбо CC84).
+/// Действия кнопок футсвича M-Vave Chocolate Plus (CC 80-83; Mute =
+/// A+B overlap — CC84 больше не действие и уходит в cc_map).
 /// u8-идентификаторы для RT-копии `[u8; 4]` в движке; строковый каталог для
 /// Settings UI — config::FOOTSWITCH_ACTIONS (индексы = эти id).
 pub const FS_REC: u8 = 0;

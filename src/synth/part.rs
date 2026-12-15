@@ -166,7 +166,7 @@ pub(super) struct Part {
     pub(super) ignore_mw: bool,
     pub(super) root_held: [bool; 128],   // keys currently physically held, for re-keying
     pub(super) root_active: Option<u8>,  // raw note currently sounding as the root
-    /// fs-mute (футсвич C+D, CC84): гейт новых нот этого парта. ОТДЕЛЬНО от
+    /// fs-mute (футсвич A+B overlap): гейт новых нот этого парта. ОТДЕЛЬНО от
     /// mute/mute_gain (те — 5ms-микс с мгновенной тишиной; fs-mute —
     /// естественное затухание). Не персистится — живое транспортное состояние.
     pub(super) fs_mute: bool,
