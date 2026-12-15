@@ -299,6 +299,8 @@ fn note_name(note: u8) -> String {
 }
 
 type MidiReconnectFn = Box<dyn FnMut(&str) -> Result<(), String>>;
+/// Убирает порт из слот-карты lib.rs (drop закрывает коннект).
+type MidiDropPortFn = Box<dyn Fn(&str)>;
 
 pub struct App {
     pub core_state_ui: CoreStateUi,
@@ -323,6 +325,7 @@ impl App {
     pub(crate) fn new(
         c: crate::init::CommonInit,
         on_midi_reconnect: MidiReconnectFn,
+        on_midi_drop_port: MidiDropPortFn,
         layer_a: PartState,
         layer_b: PartState,
         parts_extra: Vec<PartState>,
@@ -338,6 +341,7 @@ impl App {
                 parts: std::iter::once(layer_a).chain(std::iter::once(layer_b)).chain(parts_extra).collect(),
                 active_part: 0,
                 on_midi_reconnect: Some(on_midi_reconnect),
+                on_midi_drop_port: Some(on_midi_drop_port),
                 collapsed_categories: c.config.ui.collapsed_categories.iter().cloned().collect(),
                 feedback_rx: Some(c.feedback_rx),
                 cc_map: CcMap::from_config(&c.config),
@@ -383,13 +387,14 @@ impl App {
                 #[cfg(not(target_os = "android"))]
                 supported_sample_rates: c.supported_sr,
                 midi_port_names: c.midi_port_names,
-                midi_connected_port: c.midi_connected_name,
+                midi_connected_ports: c.midi_connected_names,
                 show_settings: false,
                 #[cfg(not(target_os = "android"))]
                 selected_host_idx: c.host_idx,
                 selected_sample_rate: c.config.audio.sample_rate,
                 selected_buffer_size: c.config.audio.buffer_size,
-                selected_midi_port: c.config.midi.port_name.clone(),
+                selected_midi_port: c.config.midi.port_names.first().cloned(),
+                selected_footswitch_port: c.config.midi.port_names.get(1).cloned(),
                 is_jack: c.is_jack,            },
             drum_seq_ui: DrumSeqUi {
                 show_drums: false,
@@ -546,6 +551,8 @@ impl App {
                 undo_stack: std::collections::VecDeque::new(),
                 redo_stack: Vec::new(),
                 seq_target_atom: c.handles.seq_target_atom,
+                octave_display: 0,
+                octave_flash_until: None,
             },
             audio_reconnect_ui: AudioReconnectUi {
                 audio_disconnected: c.audio_disconnected.clone(),
@@ -853,11 +860,32 @@ impl eframe::App for App {
 
                 ui.separator();
 
-                let midi_status = self
-                    .settings_audio_ui.midi_connected_port
-                    .as_deref()
-                    .unwrap_or("(disconnected)");
+                // Мультипорт: подключённые порты через « + ».
+                let midi_status = if self.settings_audio_ui.midi_connected_ports.is_empty() {
+                    "(disconnected)".to_string()
+                } else {
+                    self.settings_audio_ui.midi_connected_ports.join(" + ")
+                };
                 ui.label(format!("MIDI: {midi_status}"));
+
+                // Octave indicator: transpose of the active part as octaves
+                // (footswitch CC82/83 shifts it ±12 with no other feedback —
+                // user live report 2026-12-04). Always visible, dim; flashes
+                // strong/warn for 600 ms after a change.
+                {
+                    let oct = self.transport_ui.octave_display / 12;
+                    let flashing = self.transport_ui.octave_flash_until
+                        .map(|t| std::time::Instant::now() < t)
+                        .unwrap_or(false);
+                    let sign = if oct > 0 { "+" } else { "" };
+                    let mut text = egui::RichText::new(format!("Oct {sign}{oct}"));
+                    text = if flashing {
+                        text.strong().color(theme::TEXT_WARN)
+                    } else {
+                        text.weak().color(ui.visuals().text_color().gamma_multiply(0.55))
+                    };
+                    ui.label(text);
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // (#44) индикатор редактируемой шкалы: авто-скрытие через
@@ -2238,6 +2266,10 @@ impl App {
     fn set_active_part(&mut self, part: usize) {
         self.core_state_ui.active_part = part;
         self.core_state_ui.active_part_atom.store(part as u8, std::sync::atomic::Ordering::Relaxed);
+        // Octave badge follows the active part: resync from the GUI mirror
+        // (no flash — a part switch is not a transpose change).
+        self.transport_ui.octave_display = self.core_state_ui.parts[part].transpose;
+        self.transport_ui.octave_flash_until = None;
     }
 
     fn send_part_range(&mut self, part: usize) {

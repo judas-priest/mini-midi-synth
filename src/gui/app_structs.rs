@@ -169,6 +169,13 @@ pub struct TransportUi {
     pub redo_stack: Vec<PartUndoSnapshot>,
     /// 0 = SEQ buttons → drums, 1 = SEQ buttons → looper
     pub seq_target_atom: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// Transpose of the ACTIVE part (semitones), last seen via
+    /// ParamFeedback::PartTranspose — octave badge in the top bar. Resynced
+    /// from the GUI mirror on part switch (see set_active_part).
+    pub octave_display: i8,
+    /// While Some and in the future, the badge renders strong/warn (600 ms
+    /// flash after a transpose change).
+    pub octave_flash_until: Option<std::time::Instant>,
 }
 
 /// Audio/MIDI device settings dialog state.
@@ -180,14 +187,18 @@ pub struct SettingsAudioUi {
     pub supported_sample_rates: Vec<u32>,
 
     pub midi_port_names: Vec<String>,
-    pub midi_connected_port: Option<String>,
+    /// Мультипорт: имена портов, чей коннект сейчас жив.
+    pub midi_connected_ports: Vec<String>,
 
     pub show_settings: bool,
     #[cfg(not(target_os = "android"))]
     pub selected_host_idx: usize,
     pub selected_sample_rate: u32,
     pub selected_buffer_size: u32,
+    /// Клавиатура (dropdown «MIDI In») → config.midi.port_names[0].
     pub selected_midi_port: Option<String>,
+    /// Футсвич (dropdown «Footswitch MIDI In») → port_names[1].
+    pub selected_footswitch_port: Option<String>,
     pub is_jack: bool,
 }
 
@@ -290,6 +301,8 @@ pub struct CoreStateUi {
     pub active_part: usize,
 
     pub on_midi_reconnect: Option<super::MidiReconnectFn>,
+    /// Убирает порт из слот-карты lib.rs (drop закрывает коннект).
+    pub on_midi_drop_port: Option<super::MidiDropPortFn>,
 
     /// Collapsed patch categories
     pub collapsed_categories: HashSet<String>,

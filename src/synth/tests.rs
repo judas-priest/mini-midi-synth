@@ -580,6 +580,47 @@ fn dispatch_arp_note_off_releases_dsp_voice_with_transpose_set() {
     );
 }
 
+// ── PartTranspose feedback (octave indicator, footswitch CC82/83) ──
+
+#[test]
+fn set_part_transpose_pushes_part_transpose_feedback() {
+    let mut e = SynthEngine::new(48000.0);
+    let (tx, mut rx) = rtrb::RingBuffer::<ParamFeedback>::new(16);
+    e.set_feedback_tx(tx);
+
+    let _ = e.handle_control(ControlEvent::SetPartTranspose { part: 0, semitones: -12 });
+    // #[must_use] return: RT path ignores it explicitly (footswitch canon).
+    let _ = e.handle_control(ControlEvent::SetPartTranspose { part: 1, semitones: 7 });
+
+    let mut seen_parts = Vec::new();
+    while let Ok(fb) = rx.pop() {
+        if let ParamFeedback::PartTranspose { part, semitones } = fb {
+            seen_parts.push((part, semitones));
+        }
+    }
+    assert!(
+        seen_parts.contains(&(0, -12)),
+        "no PartTranspose{{0, -12}} in feedback ring: {seen_parts:?}"
+    );
+    assert!(
+        seen_parts.contains(&(1, 7)),
+        "no PartTranspose{{1, 7}} in feedback ring: {seen_parts:?}"
+    );
+}
+
+#[test]
+fn set_part_transpose_out_of_range_part_pushes_no_feedback() {
+    let mut e = SynthEngine::new(48000.0);
+    let (tx, mut rx) = rtrb::RingBuffer::<ParamFeedback>::new(16);
+    e.set_feedback_tx(tx);
+
+    let _ = e.handle_control(ControlEvent::SetPartTranspose { part: 99, semitones: -12 });
+    assert!(
+        rx.pop().is_err(),
+        "out-of-range part must not push PartTranspose feedback"
+    );
+}
+
 // ── Root-only mode (TECHDEBT #6) ───────────────────────────────
 
 fn note_mode_engine(mode: u8) -> SynthEngine {
@@ -2278,4 +2319,315 @@ fn program_change_applies_macros_and_arp() {
     assert!(e.arpeggiator.enabled, "PC must apply arp_enabled");
     assert!(e.arpeggiator.latch_enabled(), "PC must apply arp_latch");
     assert_eq!(e.parts[0].params.arp_gate, 0.8, "PC must swap part params");
+}
+
+// ── Footswitch CC 80-83 + A+B overlap mute (plan 2026-12-04-footswitch) ──
+
+const FS_SR: f32 = 48_000.0;
+const FS_BLOCK: usize = 64;
+/// Blocks per 16th step at 120 BPM (см. master_rec_sync.rs: 94).
+fn fs_steps(blocks: usize) -> usize { blocks * 94 }
+fn fs_run(e: &mut SynthEngine, blocks: usize) {
+    let mut l = [0.0f32; FS_BLOCK];
+    let mut r = [0.0f32; FS_BLOCK];
+    for _ in 0..blocks { e.tick_block(&mut l, &mut r); }
+}
+
+#[test]
+fn fs_cc80_rec_toggles_quantized() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(5));
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert_eq!(
+        e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1,
+        "press: armed"
+    );
+    fs_run(&mut e, fs_steps(12)); // crosses the boundary → capture starts
+    assert_eq!(
+        e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 2,
+        "capturing at the boundary"
+    );
+    // Второе нажатие — закрыть на следующей границе (quantized close).
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert_eq!(
+        e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 3,
+        "finish pending"
+    );
+    fs_run(&mut e, fs_steps(16));
+    assert!(
+        matches!(e.looper.state, crate::synth::looper::LooperState::Playing),
+        "closed at the boundary"
+    );
+}
+
+#[test]
+fn fs_cc80_release_is_noop() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(3));
+    // Release (v0) до и во время записи — состояние не трогает.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 });
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 }); // press
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 }); // release
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1,
+        "release must not toggle");
+}
+
+#[test]
+fn fs_cc82_83_transpose_active_part() {
+    let mut e = SynthEngine::new(FS_SR);
+    assert_eq!(e.parts[0].transpose, 0, "fresh part transpose");
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 82, value: 127 });
+    assert_eq!(e.parts[0].transpose, -12, "CC82 → Oct Down");
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 127 });
+    assert_eq!(e.parts[0].transpose, 0, "CC83 → Oct Up");
+    // Клэмп на границе −24 (i16-арифметика, без i8-переполнения).
+    let _ = e.handle_control(ControlEvent::SetPartTranspose { part: 0, semitones: -24 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 82, value: 127 });
+    assert_eq!(e.parts[0].transpose, -24, "−24 − 12 clamps to −24");
+    // Release — no-op.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 0 });
+    assert_eq!(e.parts[0].transpose, -24);
+}
+
+#[test]
+fn fs_cc_octave_targets_active_part() {
+    let mut e = SynthEngine::new(FS_SR);
+    e.active_part.store(1, std::sync::atomic::Ordering::Relaxed);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 82, value: 127 });
+    assert_eq!(e.parts[1].transpose, -12, "active part transposed");
+    assert_eq!(e.parts[0].transpose, 0, "other part untouched");
+}
+
+#[test]
+fn fs_cc79_reaches_cc_map_not_intercepted() {
+    let mut e = SynthEngine::new(FS_SR);
+    let mut map = crate::cc_map::CcMap::default_map();
+    map.bindings[79] = Some(crate::cc_map::CcBinding {
+        param_key: "master_volume", min_val: 0.0, max_val: 1.0,
+        logarithmic: false, scope: crate::cc_map::ParamScope::Global,
+    });
+    let _ = e.handle_control(ControlEvent::SetCcMap { map: Box::new(map) });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 79, value: 127 });
+    assert!(
+        (e.global_params.master_volume - 1.0).abs() < 1e-4,
+        "CC79 must reach the cc_map path: got {}", e.global_params.master_volume
+    );
+}
+
+#[test]
+fn fs_ch9_guarded_from_footswitch_ccs() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(3));
+    // Негатив: drum-канал (ch9) не управляет — гвард ch9 раньше перехвата.
+    e.handle_event(MidiEvent::ControlChange { channel: 9, cc: 80, value: 127 });
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0);
+    // CC84 больше не действие (mute = A+B overlap) — и на ch9 тем более.
+    e.handle_event(MidiEvent::ControlChange { channel: 9, cc: 84, value: 127 });
+    assert!(!e.parts[0].fs_mute, "ch9 CC84 must not toggle fs_mute");
+}
+
+#[test]
+fn fs_ab_overlap_toggles_mute_and_reverts_rec() {
+    // Спека (юзер-решение 2026-12-04): B press ПОКА A держится = mute
+    // toggle + откат REC, вызванного этим же нажатием A.
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(5));
+    // A press → quantized REC arm (дефолтная раскладка).
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1,
+        "A press arms REC");
+    // B press, пока A держится → mute on, REC откачен.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!(e.parts[0].fs_mute, "overlap must toggle fs_mute on");
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0,
+        "REC armed by this A press must be reverted");
+    // Release в обратном порядке — mute и REC не трогаются.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 0 });
+    assert!(e.parts[0].fs_mute, "release must not toggle mute");
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0);
+    // Повторный overlap → unmute; REC снова армится и откатывается.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!(!e.parts[0].fs_mute, "second overlap must unmute");
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0,
+        "second overlap must revert REC again");
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 0 });
+}
+
+#[test]
+fn fs_single_a_is_rec_only() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(5));
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1,
+        "A press alone arms REC");
+    assert!(!e.parts[0].fs_mute, "mute must not engage on a plain A press");
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 });
+    // B press уже ПОСЛЕ отпускания A — это не overlap.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!(!e.parts[0].fs_mute, "B after A release must not mute");
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1,
+        "armed REC untouched");
+}
+
+#[test]
+fn fs_single_b_is_tap_only() {
+    let mut e = SynthEngine::new(FS_SR);
+    let bpm0 = e.drum_engine.sequencer.bpm;
+    // Тап 1 (A отпущена): серия armed, BPM не меняется, mute не трогается.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!(!e.parts[0].fs_mute, "B press with A up must not mute");
+    assert!((e.drum_engine.sequencer.bpm - bpm0).abs() < 1e-6);
+    // 0.5 c (375 блоков по 64) → второй тап задаёт ~120 BPM.
+    fs_run(&mut e, 375);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    let bpm = e.drum_engine.sequencer.bpm;
+    assert!((bpm - 120.0).abs() < 1.0, "two taps = tap tempo, got {bpm}");
+    assert!(!e.parts[0].fs_mute);
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0,
+        "tap must not touch REC");
+}
+
+#[test]
+fn fs_set_footswitch_actions_swaps_action() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(3));
+    // Переназначили A (CC80) на MUTE — press больше НЕ армит запись.
+    let _ = e.handle_control(ControlEvent::SetFootswitchActions([FS_MUTE, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP]));
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0,
+        "remapped CC80 must not arm recording");
+}
+
+#[test]
+fn fs_cc81_tap_tempo_intervals() {
+    let mut e = SynthEngine::new(FS_SR);
+    let bpm0 = e.drum_engine.sequencer.bpm;
+    // Тап 1: серия armed, BPM не меняется.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!((e.drum_engine.sequencer.bpm - bpm0).abs() < 1e-6);
+    // 0.5 c (24000 сэмплов = 375 блоков по 64) → bpm ≈ 120.
+    fs_run(&mut e, 375);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    let bpm_half = e.drum_engine.sequencer.bpm;
+    assert!((bpm_half - 120.0).abs() < 1.0, "0.5s interval → ~120 BPM, got {bpm_half}");
+    // Третий тап через 1.0 c от второго → bpm ≈ 60.
+    fs_run(&mut e, 750);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    let bpm_one = e.drum_engine.sequencer.bpm;
+    assert!((bpm_one - 60.0).abs() < 1.0, "1.0s interval → ~60 BPM, got {bpm_one}");
+    // Тап через 5 c — вне [0.2, 2.0] c: серия сброшена, BPM не изменился.
+    fs_run(&mut e, 3750);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!((e.drum_engine.sequencer.bpm - bpm_one).abs() < 1e-6, "out-of-range tap must reset, not set");
+    // Следующий одиночный тап после сброса — снова только armed.
+    fs_run(&mut e, 375);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!((e.drum_engine.sequencer.bpm - bpm_one).abs() < 1e-6, "first tap of a new series is a no-op");
+}
+
+#[test]
+fn fs_cc81_tap_release_is_noop() {
+    let mut e = SynthEngine::new(FS_SR);
+    let bpm0 = e.drum_engine.sequencer.bpm;
+    fs_run(&mut e, 375);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 0 });
+    fs_run(&mut e, 375);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 0 });
+    assert!((e.drum_engine.sequencer.bpm - bpm0).abs() < 1e-6, "releases must not feed tap tempo");
+}
+
+#[test]
+fn fs_mute_releases_voices_and_gates_new_notes() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::SetPartNoteMode { part: 0, mode: NOTE_MODE_BASS });
+    // Негатив: до fs-mute нота звучит.
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing()),
+        "note must sound before fs_mute"
+    );
+    // CC80 → fs_mute on (раскладка A=MUTE): голос в release, новые ноты гейтятся.
+    let _ = e.handle_control(ControlEvent::SetFootswitchActions([FS_MUTE, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP]));
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert!(e.parts[0].fs_mute, "fs_mute set");
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && v.is_releasing()),
+        "sounding voice must decay naturally (release, not kill)"
+    );
+    // Отпускаем клавишу 60 (голос уже в release — так BASS-latch не держит корень).
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 });
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 62, velocity: 100 });
+    assert!(
+        !e.parts[0].voices.iter().any(|v| v.active && v.note == 62 && !v.is_releasing()),
+        "new notes must be gated while fs_mute"
+    );
+    // CC80 press снова — off: новые ноты звучат.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert!(!e.parts[0].fs_mute);
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 64, velocity: 100 });
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && v.note == 64 && !v.is_releasing()),
+        "after unmute new notes must sound"
+    );
+}
+
+#[test]
+fn fs_mute_releases_pedal_held_note_naturally() {
+    let mut e = SynthEngine::new(FS_SR);
+    // POLY (дефолт) — канонический pedal-held путь (sustained_notes).
+    let _ = e.handle_control(ControlEvent::SetSustain { on: true });
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    e.handle_event(MidiEvent::NoteOff { channel: 0, note: 60 }); // pedal-held
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing()),
+        "pedal-held voice sustains"
+    );
+    let _ = e.handle_control(ControlEvent::SetFootswitchActions([FS_MUTE, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP]));
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    let held = e.parts[0].voices.iter().find(|v| v.active && v.src_note == 60)
+        .expect("pedal-held voice must still exist (decay, not click)");
+    assert!(held.is_releasing(), "fs_mute releases the pedal-held voice into natural decay");
+}
+
+#[test]
+fn fs_mute_is_per_part() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::SetPartNoteMode { part: 0, mode: NOTE_MODE_BASS });
+    let _ = e.handle_control(ControlEvent::SetPartNoteMode { part: 1, mode: NOTE_MODE_BASS });
+    let _ = e.handle_control(ControlEvent::SetFootswitchActions([FS_MUTE, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP]));
+    e.active_part.store(1, std::sync::atomic::Ordering::Relaxed);
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert!(e.parts[1].fs_mute, "muted part");
+    assert!(!e.parts[0].fs_mute, "other part untouched");
+    e.handle_event(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 100 });
+    assert!(
+        e.parts[0].voices.iter().any(|v| v.active && !v.is_releasing()),
+        "part 0 notes must still sound"
+    );
+}
+
+#[test]
+fn fs_mute_double_press_toggles_twice() {
+    let mut e = SynthEngine::new(FS_SR);
+    let _ = e.handle_control(ControlEvent::SetFootswitchActions([FS_MUTE, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP]));
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert!(!e.parts[0].fs_mute, "double press in one drain toggles twice (legally)");
 }

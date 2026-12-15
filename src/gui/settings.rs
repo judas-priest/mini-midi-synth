@@ -442,6 +442,21 @@ impl App {
                     ParamFeedback::PickupDone { key } => {
                         self.core_state_ui.pickup_indicators.remove(key);
                     }
+                    ParamFeedback::PartTranspose { part, semitones } => {
+                        // Octave indicator: track the ACTIVE part only
+                        // (footswitch CC82/83 act on it; row edits of other
+                        // parts must not disturb the badge). Flash 600 ms on
+                        // a visible change.
+                        if part == self.core_state_ui.active_part {
+                            if self.transport_ui.octave_display != semitones {
+                                self.transport_ui.octave_flash_until = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(600),
+                                );
+                            }
+                            self.transport_ui.octave_display = semitones;
+                        }
+                    }
                     ParamFeedback::NavigatePress => {
                         self.led_ui.nav_press_time = Some(std::time::Instant::now());
                     }
@@ -765,15 +780,23 @@ impl App {
                 ui.add_space(theme::SP_LG);
                 ui.heading("MIDI");
 
+                // Два dropdown'а (привычный вид старого «Port:»): клавиатура
+                // и футсвич подключаются ОДНОВРЕМЕННО (мультипорт-бэкенд).
+                // Клавиатура → port_names[0], футсвич → port_names[1].
+                // Смена = diff-коннект через apply_midi_changes.
+                let kb_before = self.settings_audio_ui.selected_midi_port.clone();
+                let fs_before = self.settings_audio_ui.selected_footswitch_port.clone();
+                if self.settings_audio_ui.midi_port_names.is_empty() {
+                    ui.colored_label(theme::TEXT_SECONDARY, "(no MIDI inputs found)");
+                }
                 egui::Grid::new("midi_settings")
                     .num_columns(2)
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("Port:");
-                        let current_label = self.settings_audio_ui.selected_midi_port.clone()
-                            .unwrap_or_else(|| "(none)".to_string());
+                        ui.label("MIDI In:");
+                        let kb_label = kb_before.clone().unwrap_or_else(|| "(none)".to_string());
                         egui::ComboBox::from_id_salt("midi_port")
-                            .selected_text(&current_label)
+                            .selected_text(&kb_label)
                             .width(280.0)
                             .show_ui(ui, |ui| {
                                 let none_val: Option<String> = None;
@@ -783,16 +806,73 @@ impl App {
                                 }
                             });
                         ui.end_row();
+
+                        ui.label("Footswitch MIDI In:");
+                        let fs_label = fs_before.clone().unwrap_or_else(|| "(none)".to_string());
+                        egui::ComboBox::from_id_salt("fs_midi_port")
+                            .selected_text(&fs_label)
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                let none_val: Option<String> = None;
+                                ui.selectable_value(&mut self.settings_audio_ui.selected_footswitch_port, none_val, "(none)");
+                                for name in &self.settings_audio_ui.midi_port_names {
+                                    ui.selectable_value(&mut self.settings_audio_ui.selected_footswitch_port, Some(name.clone()), name.as_str());
+                                }
+                            });
+                        ui.end_row();
                     });
+                let midi_sel_changed =
+                    self.settings_audio_ui.selected_midi_port != kb_before
+                    || self.settings_audio_ui.selected_footswitch_port != fs_before;
+                if midi_sel_changed {
+                    self.apply_midi_changes();
+                }
 
                 ui.horizontal(|ui| {
                     if ui.button("\u{21BB} Refresh").clicked() {
                         self.refresh_midi_ports();
                     }
                     if ui.button("Connect").clicked() {
-                        self.apply_midi();
+                        self.apply_midi_changes();
                     }
                 });
+
+                ui.add_space(theme::SP_SM);
+                // Footswitch (M-Vave Chocolate Plus): 4 dropdown'а A-D
+                // (CC 80-83); Mute = A+B overlap, фиксирован. Смена =
+                // config + push RT-копии + persist.
+                ui.heading("Footswitch");
+                let mut acts = self.core_state_ui.config.ui.footswitch_actions.clone();
+                crate::config::normalize_footswitch_actions(&mut acts);
+                let mut acts_changed = false;
+                egui::Grid::new("footswitch_actions")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        for (i, label) in ["A (CC80)", "B (CC81)", "C (CC82)", "D (CC83)"].iter().enumerate() {
+                            ui.label(*label);
+                            let sel = acts[i].clone();
+                            egui::ComboBox::from_id_salt(format!("fs_action_{i}"))
+                                .selected_text(&sel)
+                                .width(140.0)
+                                .show_ui(ui, |ui| {
+                                    for name in crate::config::FOOTSWITCH_ACTIONS {
+                                        if ui.selectable_label(*name == sel, name).clicked() {
+                                            acts[i] = name.to_string();
+                                            acts_changed = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+                        }
+                    });
+                ui.colored_label(theme::TEXT_SECONDARY, "Mute (natural decay) = A+B overlap (press B while A held)");
+                if acts_changed {
+                    self.core_state_ui.config.ui.footswitch_actions = acts;
+                    let ids = crate::config::footswitch_action_ids(&self.core_state_ui.config.ui);
+                    let _ = self.core_state_ui.ctrl_tx.push(ControlEvent::SetFootswitchActions(ids));
+                    self.mark_config_dirty();
+                }
 
                 // SF2 SoundFont section
                 ui.add_space(theme::SP_LG);
@@ -964,25 +1044,44 @@ impl App {
         self.settings_audio_ui.show_settings = open;
     }
 
-    pub(super) fn apply_midi(&mut self) {
-        if let Some(port_name) = &self.settings_audio_ui.selected_midi_port {
-            let port_name = port_name.clone();
+    /// Diff по двум dropdown'ам (клавиатура/футсвич): новые выбранные —
+    /// connect, убранные — drop (замыкание удаляет коннект из слот-карты
+    /// lib.rs). Итог пишется в config.midi.port_names (клавиатура = слот 0,
+    /// футсвич = слот 1) и зеркалится в midi_connected_ports. Дубль одного
+    /// порта в обоих dropdown'ах коннектится один раз.
+    pub(super) fn apply_midi_changes(&mut self) {
+        let kb = self.settings_audio_ui.selected_midi_port.clone();
+        let fs = self.settings_audio_ui.selected_footswitch_port.clone();
+        let mut selected: Vec<String> = Vec::new();
+        if let Some(p) = kb { selected.push(p); }
+        if let Some(p) = fs { if !selected.contains(&p) { selected.push(p); } }
+        let mut connected = self.settings_audio_ui.midi_connected_ports.clone();
+
+        // Убранные порты: закрыть их коннекты.
+        let removed: Vec<String> = connected.iter().filter(|c| !selected.contains(c)).cloned().collect();
+        for name in &removed {
+            if let Some(drop_port) = &self.core_state_ui.on_midi_drop_port {
+                drop_port(name);
+            }
+        }
+        connected.retain(|c| selected.contains(c));
+
+        // Новые порты: connect.
+        for name in &selected {
+            if connected.contains(name) { continue; }
             if let Some(reconnect) = &mut self.core_state_ui.on_midi_reconnect {
-                match reconnect(&port_name) {
+                match reconnect(name) {
                     Ok(()) => {
-                        self.settings_audio_ui.midi_connected_port = Some(port_name.clone());
-                        self.core_state_ui.config.midi.port_name = Some(port_name.clone());
-                        self.show_toast(format!("MIDI: {port_name}"), ToastKind::Success);
-                        self.snapshot_preset_and_mark_dirty();
+                        connected.push(name.clone());
+                        self.show_toast(format!("MIDI: {name}"), ToastKind::Success);
                     }
                     Err(e) => { self.show_toast(format!("MIDI error: {e}"), ToastKind::Error); }
                 }
             }
-        } else {
-            self.settings_audio_ui.midi_connected_port = None;
-            self.core_state_ui.config.midi.port_name = None;
-            self.show_toast("MIDI disconnected", ToastKind::Info);
-            self.snapshot_preset_and_mark_dirty();
         }
+
+        self.settings_audio_ui.midi_connected_ports = connected;
+        self.core_state_ui.config.midi.port_names = selected;
+        self.snapshot_preset_and_mark_dirty();
     }
 }

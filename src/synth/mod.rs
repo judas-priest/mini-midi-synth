@@ -157,6 +157,7 @@ impl ScopeBuffer {
 mod events;
 pub use events::{ControlEvent, DrumParam, LoadPatchEvent, MidiEvent, NOTE_MODE_BASS, NOTE_MODE_POLY,
     NOTE_MODE_ROOT, ParamFeedback, PartFullState};
+pub use events::{FS_MUTE, FS_NOOP, FS_OCT_DOWN, FS_OCT_UP, FS_REC, FS_TAP_TEMPO};
 pub(crate) use events::{RootDecision, RootOff};
 // effective_pb/effective_mw: the engine path lives in part.rs; this re-export
 // is for tests.rs (`super::effective_pb`).
@@ -300,6 +301,25 @@ pub struct SynthEngine {
     /// #14): without it the drum sample hangs until panic. First delivered
     /// off clears the bit; a second off still reaches drums via seq_route==2.
     seq_drum_active: u16,
+    /// Действия кнопок футсвича — RT-копия, обновляется из GUI через
+    /// ControlEvent::SetFootswitchActions (config на GUI-потоке, читать
+    /// оттуда с RT нельзя). Индексы = CC 80-83, значения — FS_*-id.
+    fs_actions: [u8; 4],
+    /// Mute = A+B overlap (юзер-решение 2026-12-04): механически
+    /// одновременных нажатий не бывает, детект = B нажата ПОКА A держится.
+    /// held-трекинг по press (v>=64) / release (v<64).
+    fs_a_held: bool,
+    fs_b_held: bool,
+    /// Последний A-пресс выполнил FS_REC (arm/close). Нужен для отката REC
+    /// при overlap-муте: если A переназначен — откатывать нечего.
+    fs_a_fired_rec: bool,
+    /// Счётчик проигранных сэмплов (RT-время для tap tempo; Instant на RT
+    /// не нужен — счётчик детерминирован в тестах).
+    samples_played: u64,
+    /// Позиция предыдущего тапа (samples_played на момент нажатия).
+    tap_last: u64,
+    /// Первый тап серии получен (второй тап задаёт BPM).
+    tap_armed: bool,
 }
 
 mod cached_fx;
@@ -393,6 +413,14 @@ impl SynthEngine {
             midi_seq_buf: Vec::new(),
             seq_route: [0u8; 16],
             seq_drum_active: 0,
+            // Дефолт раскладки: A=Rec, B=Tap Tempo, C=Oct Down, D=Oct Up.
+            fs_actions: [FS_REC, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP],
+            fs_a_held: false,
+            fs_b_held: false,
+            fs_a_fired_rec: false,
+            samples_played: 0,
+            tap_last: 0,
+            tap_armed: false,
         }
     }
 
@@ -522,6 +550,9 @@ impl SynthEngine {
             (p.sf2_mode, p.transpose, p.min_note, p.max_note, p.vel_min, p.vel_max)
         };
         if raw < lo || raw > hi || velocity < vmin || velocity > vmax { return false; }
+        // fs-mute (футсвич C+D): центральный гейт — покрывает живую игру,
+        // арп и секвencer (все ноты идут через route_note_on).
+        if self.parts[i].fs_mute { return false; }
         let RootDecision::Sound { release, note } = self.parts[i].root_on(raw) else { return false };
         let tr = |n: u8| (n as i16 + transpose as i16).clamp(0, 127) as u8;
         if sf2_mode {
@@ -776,6 +807,63 @@ impl SynthEngine {
     /// N целых циклов паттерна (сколько сыграл). Everything else (stopped
     /// sequencer, Steps=1, overdub from Playing, disarming) — прежнее
     /// немедленное поведение (Bars свободного режима не трогаются).
+    /// Футсвич Oct Down/Up: ABSOLUTE SetPartTranspose на активный парт
+    /// (transpose ± 12, клэмп −24..24 в i16-арифметике — i8-переполнение
+    /// паникует в debug при hand-edited state). GUI-канон −24..=24.
+    fn footswitch_transpose(&mut self, delta: i16) {
+        let part = self.active_part.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let cur = self.parts.get(part).map(|l| l.transpose);
+        if let Some(cur) = cur {
+            let next = (cur as i16 + delta).clamp(-24, 24) as i8;
+            // handle_control #[must_use]: возврат (RT-путь) игнорируем явно.
+            let _ = self.handle_control(ControlEvent::SetPartTranspose { part, semitones: next });
+        }
+    }
+
+    /// Tap tempo футсвичом: интервал двух последних тапов → BPM
+    /// (юзер 2026-12-04). Вне [0.2, 2.0] c — сброс серии. Запись — только
+    /// sequencer.bpm (SSOT, как BPM-слайдер): LFO/Arp/лупер наследуют
+    /// per-block; GUI-поле BPM отстаёт до касания слайдера — accepted.
+    /// Выполнить действие слота раскладки (0..4 = CC80..83).
+    fn fs_run_action(&mut self, slot: usize) {
+        match self.fs_actions[slot] {
+            FS_REC => self.master_toggle_record(),
+            FS_TAP_TEMPO => self.footswitch_tap_tempo(),
+            FS_OCT_DOWN => self.footswitch_transpose(-12),
+            FS_OCT_UP => self.footswitch_transpose(12),
+            FS_MUTE => self.fs_toggle_mute(),
+            _ => {} // NOOP — незанятый слот
+        }
+    }
+
+    /// fs-mute активного парта: звучащие голоса в release + сэмплер
+    /// part_all_notes_off (естественное затухание), новые ноты гейтятся
+    /// в route_note_on. split-логика не нужна: parts и sampler — разные
+    /// поля, borrows disjoint.
+    fn fs_toggle_mute(&mut self) {
+        let part = self.active_part.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        if let Some(p) = self.parts.get_mut(part) {
+            let on = !p.fs_mute;
+            p.set_fs_mute(&mut self.sampler, part, on);
+        }
+    }
+
+    fn footswitch_tap_tempo(&mut self) {
+        let now = self.samples_played;
+        let prev = self.tap_last;
+        self.tap_last = now;
+        if self.tap_armed {
+            let sec = now.saturating_sub(prev) as f32 / self.sample_rate;
+            if (0.2..=2.0).contains(&sec) {
+                self.drum_engine.sequencer.bpm = 60.0 / sec;
+            } else {
+                self.tap_armed = false; // серия сброшена (мимо ритма)
+            }
+        } else {
+            self.tap_armed = true;
+        }
+    }
+
     pub fn master_toggle_record(&mut self) {
         let looper_rec = matches!(
             self.looper.state,
@@ -1212,6 +1300,67 @@ impl SynthEngine {
                 // Принятый side-effect: channel-9 CC исчезают из CcReceived
                 // GUI-фидбека — осознанно (CC-learn на drum-канале не фича).
                 if channel == 9 { return; }
+                // FootCtrlPlus (юзер 2026-12-04): CC 80-83 — действия ногой.
+                // Mute = A+B overlap (юзер-решение 2026-12-04: без комбо CC84
+                // в приложении M-Vave; механически одновременных нажатий не
+                // бывает — детект = B нажата ПОКА A держится). CC84 больше НЕ
+                // перехватывается — уходит в cc_map (юзер может легально
+                // забиндить CC84 в параметр). Перехват ДО cc_map/learn/CC1-4
+                // (CC80-83 как mod-источники отключены — намеренно). press
+                // (value>=64) = действие, release — только held-трекинг.
+                if (80..=83).contains(&cc) {
+                    let press = value >= 64;
+                    match cc {
+                        80 => {
+                            if press {
+                                if self.fs_b_held {
+                                    // A при зажатой B = mute; назначенное
+                                    // действие НЕ выполняется. Если A-пресс
+                                    // успел армить REC — откат вторым toggle.
+                                    self.fs_toggle_mute();
+                                    if self.fs_a_fired_rec {
+                                        self.master_toggle_record();
+                                        self.fs_a_fired_rec = false;
+                                    }
+                                } else {
+                                    // Откат REC возможен только если этот
+                                    // пресс реально выполнял FS_REC.
+                                    if self.fs_actions[0] == FS_REC { self.fs_a_fired_rec = true; }
+                                    self.fs_run_action(0);
+                                }
+                            } else {
+                                self.fs_a_fired_rec = false;
+                            }
+                            self.fs_a_held = press;
+                        }
+                        81 => {
+                            if press {
+                                if self.fs_a_held {
+                                    // B при зажатой A = mute, tap не
+                                    // выполняется; REC, арченный этим же
+                                    // A-прессом, откатывается. Цена
+                                    // случайного A-пресса: если граница
+                                    // паттерна успела пройти между нажатиями,
+                                    // quantized close ставит finish_pending —
+                                    // пустой луп закроется на следующей
+                                    // границе (осознанный компромисс).
+                                    self.fs_toggle_mute();
+                                    if self.fs_a_fired_rec {
+                                        self.master_toggle_record();
+                                        self.fs_a_fired_rec = false;
+                                    }
+                                } else {
+                                    self.fs_run_action(1);
+                                }
+                            }
+                            self.fs_b_held = press;
+                        }
+                        _ => {
+                            if press { self.fs_run_action((cc - 80) as usize); }
+                        }
+                    }
+                    return;
+                }
                 // Check assignable mod sources (CC1..CC4)
                 for i in 0..4 {
                     if cc == self.cc_numbers[i] {
@@ -1359,6 +1508,7 @@ impl SynthEngine {
             | ControlEvent::MidiSeqSetTrackMute { .. }
             | ControlEvent::SetArpParams { .. }
             | ControlEvent::SetArpLatch { .. }
+            | ControlEvent::SetFootswitchActions(..)
             => self.hc_seq(event),
         }
     }
@@ -1628,7 +1778,15 @@ impl SynthEngine {
                 // stay releasable across the change. SF2 voices transpose
                 // engine-side and are covered by the state-change drains
                 // (SetPartSf2Mode/ProgramChange/panic) — no extra action here.
-                if let Some(l) = self.parts.get_mut(part) { l.transpose = semitones; }
+                if let Some(l) = self.parts.get_mut(part) {
+                    l.transpose = semitones;
+                    // Feedback for the GUI octave indicator: covers ALL
+                    // transpose sources (footswitch CC82/83, slider, undo).
+                    // Lock-free ring — same RT-safe pattern as DrumPatternsSync.
+                    if let Some(ref mut tx) = self.feedback_tx {
+                        let _ = tx.push(ParamFeedback::PartTranspose { part, semitones });
+                    }
+                }
             }
             ControlEvent::SetPartMono { part, mono } => {
                 if let Some(l) = self.parts.get_mut(part) {
@@ -2137,6 +2295,7 @@ impl SynthEngine {
                 }
                 self.arpeggiator.set_latch(latch);
             }
+            ControlEvent::SetFootswitchActions(actions) => { self.fs_actions = actions; }
             _ => {}
         }
         // Every variant that owns heap memory returns early above; reaching
@@ -2191,6 +2350,8 @@ impl SynthEngine {
     /// mod matrix, effect params) happen once per block for efficiency.
     pub fn tick_block(&mut self, buf_l: &mut [f32], buf_r: &mut [f32]) {
         let block_len = buf_l.len();
+        // RT-время для tap tempo футсвича (samples-счётчик, не Instant).
+        self.samples_played += block_len as u64;
 
         // --- Control rate (once per block) ---
         let at_alpha = 1.0 - (-(block_len as f32) / (0.010 * self.sample_rate)).exp();

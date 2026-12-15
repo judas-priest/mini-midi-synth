@@ -108,8 +108,10 @@ pub(crate) struct CommonInit {
     pub(crate) handles: EngineHandles,
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub(crate) midi_port_names: Vec<String>,
-    pub(crate) midi_conn: Option<MidiInputConnection<()>>,
-    pub(crate) midi_connected_name: Option<String>,
+    /// Мультипорт: по одному (имя, коннект) на каждый выбранный порт.
+    pub(crate) midi_conns: Vec<(String, MidiInputConnection<()>)>,
+    /// Имена успешно подключённых портов (для headless-вывода).
+    pub(crate) midi_connected_names: Vec<String>,
     pub(crate) patch_idx: usize,
     pub(crate) _audio_handle: audio::AudioBackend,
     pub(crate) audio_disconnected: Arc<AtomicBool>,
@@ -240,28 +242,29 @@ pub(crate) fn init_common() -> Result<CommonInit> {
 
     log::info!("[init] MIDI ports: {midi_port_names:?}");
 
+    // Мультипорт: коннектим КАЖДЫЙ выбранный порт (клавиатура + футсвич).
+    // Fallback «Some(0)» старого кода удалён: пустой список = нет
+    // MIDI-коннекта. Два и более midir-колбэка делят Arc<Mutex<Producer>>
+    // MIDI-ринга — короткий blocking lock на НЕ-RT потоках (приемлемо);
+    // дроп событий бывает только при полном ринге и считается в
+    // CountingProducer.
     #[cfg(not(target_os = "android"))]
-    let midi_port_idx = config
-        .midi
-        .port_name
-        .as_deref()
-        .and_then(|name| find_midi_port(&midi_port_names, name))
-        .or(if midi_port_names.is_empty() { None } else { Some(0) });
-
+    let mut midi_conns: Vec<(String, MidiInputConnection<()>)> = Vec::new();
     #[cfg(not(target_os = "android"))]
-    let midi_conn: Option<MidiInputConnection<()>> = midi_port_idx.and_then(|idx| {
-        midi::connect(idx, midi_tx_shared.clone(), note_state.clone(), pad_state.clone()).ok()
-    });
+    let mut midi_connected_names: Vec<String> = Vec::new();
+    #[cfg(not(target_os = "android"))]
+    for name in &config.midi.port_names {
+        if let Some(idx) = find_midi_port(&midi_port_names, name) {
+            if let Ok(c) = midi::connect(idx, midi_tx_shared.clone(), note_state.clone(), pad_state.clone()) {
+                midi_conns.push((name.clone(), c));
+                midi_connected_names.push(name.clone());
+            }
+        }
+    }
     #[cfg(target_os = "android")]
-    let midi_conn: Option<MidiInputConnection<()>> = None;
-
-    #[cfg(not(target_os = "android"))]
-    let midi_connected_name = midi_port_idx
-        .and_then(|idx| midi_port_names.get(idx))
-        .filter(|_| midi_conn.is_some())
-        .cloned();
+    let midi_conns: Vec<(String, MidiInputConnection<()>)> = Vec::new();
     #[cfg(target_os = "android")]
-    let midi_connected_name: Option<String> = None;
+    let midi_connected_names: Vec<String> = Vec::new();
 
     let patch_idx = config
         .ui
@@ -294,8 +297,8 @@ pub(crate) fn init_common() -> Result<CommonInit> {
         program_change_atom,
         handles: h,
         midi_port_names,
-        midi_conn,
-        midi_connected_name,
+        midi_conns,
+        midi_connected_names,
         patch_idx,
         _audio_handle: audio_backend,
         audio_disconnected,
