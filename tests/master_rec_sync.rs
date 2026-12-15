@@ -161,9 +161,13 @@ fn tc9_multitrack_records_only_sounding_parts() {
         let disp = e.looper.display();
         let disp = disp.lock().unwrap();
         let ons: Vec<_> = disp.events.iter().filter(|ev| ev.velocity > 0).collect();
-        assert!(ons.iter().any(|ev| ev.note == 40 && ev.part_id == 0), "40 -> part 0");
+        // TECHDEBT #32: в лупер пишется ЭФФЕКТИВНАЯ высота (raw + transpose
+        // на момент записи): part 0 имеет transpose +12, raw 40 записан
+        // как 52. Реплей декомпенсирует текущим transpose — звучит как
+        // записано при любой смене октавы.
+        assert!(ons.iter().any(|ev| ev.note == 52 && ev.part_id == 0), "40+12 -> part 0");
         assert!(ons.iter().any(|ev| ev.note == 72 && ev.part_id == 1), "72 -> part 1");
-        assert!(!ons.iter().any(|ev| ev.note == 40 && ev.part_id == 1), "40 must NOT tag part 1");
+        assert!(!ons.iter().any(|ev| ev.note == 52 && ev.part_id == 1), "40 must NOT tag part 1");
         let offs = disp.events.iter().filter(|ev| ev.velocity == 0).count();
         assert!(offs <= 4, "no 15-per-note garbage offs: got {offs}");
     }

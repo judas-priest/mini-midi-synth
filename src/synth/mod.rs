@@ -695,6 +695,10 @@ impl SynthEngine {
 
     /// Routes the note-offs returned by looper mute/solo mutators to the
     /// recorded part (SF2 or DSP), so muting stops what is sounding.
+    /// TECHDEBT #32: события хранят ЭФФЕКТИВНУЮ высоту (raw + transpose на
+    /// момент записи). SF2-сэмплер ноты в этом пространстве и глохнет
+    /// напрямую; DSP-голоса ключуются по raw — декомпенсируем текущим
+    /// transpose (voice src_note = baked − transpose с реплея).
     fn route_looper_note_offs(&mut self, note_offs: &[(u8, u8, u8)]) {
         for &(note, vel, part_id) in note_offs {
             if part_id == 255 { break; }
@@ -703,7 +707,8 @@ impl SynthEngine {
                     if part.sf2_mode {
                         self.sampler.note_off(part_id as usize, note);
                     } else {
-                        part.note_off(note);
+                        let raw = (note as i16 - part.transpose as i16).clamp(0, 127) as u8;
+                        part.note_off(raw);
                     }
                 }
             }
@@ -721,7 +726,13 @@ impl SynthEngine {
         {
             return;
         }
-        self.looper.record_event(note, velocity, part);
+        // TECHDEBT #32 (юзер, 2026-12): в лупер пишется ЗВУЧАЩАЯ высота —
+        // raw + transpose НА МОМЕНТ ЗАПИСИ. Реплей декомпенсирует текущим
+        // transpose, поэтому смена октавы (CC82/83) после записи не сдвигает
+        // уже записанный луп — влияет только на живую игру.
+        let t = self.parts[part as usize].transpose as i16;
+        let eff = (note as i16 + t).clamp(0, 127) as u8;
+        self.looper.record_event(eff, velocity, part);
     }
 
     /// Master transport (#32): start both transports (drums + looper).
@@ -2558,6 +2569,18 @@ impl SynthEngine {
                 if note == 0 && vel == 0 && part_id == 255 { break; }
                 let pi = part_id as usize;
                 if self.parts.get(pi).map(|p| !p.enabled).unwrap_or(true) { continue; }
+                // TECHDEBT #32: в событиях записана ЭФФЕКТИВНАЯ высота
+                // (raw + transpose на момент записи, см. record_for_looper).
+                // Декомпенсируем текущим transpose — route/sampler снова
+                // прибавят его, звучащая высота = записанная при любой
+                // смене октавы после записи (и посреди реплея). Кламп на
+                // краях 0/127 — обычная сатурация диапазона.
+                let tr_now = self.parts[pi].transpose as i16;
+                let note = (note as i16 - tr_now).clamp(0, 127) as u8;
+                // root_on/root_off latch (Bass-режим) на реплее видит
+                // декомпенсированный raw, а не физическую клавишу записи —
+                // реплей и не есть физическая клавиша; on/off пары
+                // симметричны, latch-состояние сходится.
                 if self.parts[pi].note_mode != NOTE_MODE_POLY {
                     // Note-mode gate (range/velocity checked inside)
                     if vel > 0 { self.route_note_on(pi, note, vel); }
