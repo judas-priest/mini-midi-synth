@@ -2645,3 +2645,25 @@ fn fs_mute_double_press_toggles_twice() {
     e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
     assert!(!e.parts[0].fs_mute, "double press in one drain toggles twice (legally)");
 }
+
+#[test]
+fn replay_dispatch_store_take_semantics() {
+    // Карта стабильного диспатча (TECHDEBT #33): повторный on той же
+    // (part, eff) ОБНОВЛЯЕТ слот; off снимает ровно запомненное; удаление
+    // — swap с последним (порядок остальных не важен, ключевой поиск).
+    let mut e = SynthEngine::new(FS_SR);
+    e.replay_dispatch_store(1, 60, 72, 72);
+    e.replay_dispatch_store(1, 64, 76, 76);
+    e.replay_dispatch_store(2, 60, 60, 55); // другой парт — другой слот
+    // Повторный on той же ноты — обновление, без роста карты.
+    e.replay_dispatch_store(1, 60, 73, 73);
+    assert_eq!(e.replay_dispatch_len, 3, "re-on must update, not append");
+    assert_eq!(e.replay_dispatch_take(1, 60), Some((73, 73)));
+    assert_eq!(e.replay_dispatch_take(2, 60), Some((60, 55)), "per-part keys");
+    assert_eq!(e.replay_dispatch_len, 1);
+    // Сиротский off — None.
+    assert_eq!(e.replay_dispatch_take(1, 60), None);
+    // Оставшийся слот пережил swap-удаления.
+    assert_eq!(e.replay_dispatch_take(1, 64), Some((76, 76)));
+    assert_eq!(e.replay_dispatch_len, 0);
+}

@@ -170,3 +170,37 @@ fn transpose_change_mid_replay_keeps_loop_pitch() {
     let pass2 = capture(&mut e, ONE_BAR_TICKS as f32 / SR);
     assert_pitch(pitch_after_onset(&pass2), 60);
 }
+
+/// Requirement (юзер, live report): a transpose change BETWEEN a replayed
+/// note's on and off must not orphan the voice — the off must dispatch the
+/// SAME raw pitch its on did (stable per held note), otherwise the note
+/// hangs after the key is released. The sounding pitch of the held note
+/// drifting with the change is part-internal transpose (DAW canon).
+#[test]
+fn octave_change_mid_note_no_hang() {
+    let mut e = engine();
+    record_note(&mut e, 60); // eff 60, on at loop tick 0, off at ~0.15 s
+
+    // Replay pass starts at T=-12: on dispatches raw' = 60 - (-12) = 72.
+    let _ = e.handle_control(ControlEvent::SetPartTranspose { part: 0, semitones: -12 });
+    let mut l = [0f32; BLOCK_SIZE];
+    let mut r = [0f32; BLOCK_SIZE];
+    let mut blocks = 0;
+    while blocks < 100 {
+        e.tick_block(&mut l, &mut r);
+        blocks += 1;
+        if l.iter().any(|&s| s.abs() > 5e-3) { break; }
+    }
+    assert!(blocks < 100, "replayed note never sounded");
+    // MID-HELD (the off sits ~0.15 s into the pass): shift the octave back.
+    let _ = e.handle_control(ControlEvent::SetPartTranspose { part: 0, semitones: 0 });
+    // Without the stable-dispatch map the off recomputes raw'' = 60,
+    // misses the voice (src_note 72) and it hangs forever.
+    let tail = capture(&mut e, 1.5);
+    let late = &tail[(0.4 * SR) as usize..]; // skip the release tail
+    let peak = late.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    assert!(
+        peak < 2e-3,
+        "held voice must release on its off after a mid-note octave change (hang), peak {peak}"
+    );
+}

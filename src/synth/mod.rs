@@ -321,6 +321,14 @@ pub struct SynthEngine {
     tap_last: u64,
     /// Первый тап серии получен (второй тап задаёт BPM).
     tap_armed: bool,
+    /// Карта УДЕРЖИВАЕМЫХ реплей-нот лупера (part, eff) → (raw, sf2_key)
+    /// на момент note-on (TECHDEBT #33, юзер 2026-12: смена октавы между
+    /// on и off давала raw'_off ≠ raw'_on — голос не находился и висел
+    /// после отпускания клавиши). Фикс. массив, RT-safe; чистка — на off,
+    /// GC не нужен: живых удержанных нот немного; при переполнении —
+    /// fallback eff − T_now (см. replay_dispatch_store).
+    replay_dispatch: [[u8; 4]; 16],
+    replay_dispatch_len: usize,
 }
 
 mod cached_fx;
@@ -420,6 +428,8 @@ impl SynthEngine {
             samples_played: 0,
             tap_last: 0,
             tap_armed: false,
+            replay_dispatch: [[0u8; 4]; 16],
+            replay_dispatch_len: 0,
         }
     }
 
@@ -712,6 +722,43 @@ impl SynthEngine {
                 }
             }
         }
+    }
+
+    /// TECHDEBT #33: запомнить диспатч реплей-ноты на время удержания.
+    /// Повторный on той же (part, eff) обновляет слот (overdub/новый проход
+    /// лупа). Карта маленькая и чистится на off, поэтому переполнение —
+    /// экзотика (много СИРОТСКИХ on без off, напр. луп остановлен посреди
+    /// нот): тогда слот не пишется, off уйдёт по fallback-декомпенсации.
+    fn replay_dispatch_store(&mut self, part: u8, eff: u8, raw: u8, sf2_key: u8) {
+        let n = self.replay_dispatch_len;
+        if let Some(slot) = self.replay_dispatch[..n]
+            .iter_mut()
+            .find(|s| s[0] == part && s[1] == eff)
+        {
+            slot[2] = raw;
+            slot[3] = sf2_key;
+            return;
+        }
+        if n < self.replay_dispatch.len() {
+            self.replay_dispatch[n] = [part, eff, raw, sf2_key];
+            self.replay_dispatch_len = n + 1;
+        }
+    }
+
+    /// TECHDEBT #33: снять запомненный (raw, sf2_key) удержанной ноты —
+    /// off диспатчит те же величины, что on (голос guaranteed совпадёт).
+    /// None = сиротский off. Удаление — swap с последним слотом.
+    fn replay_dispatch_take(&mut self, part: u8, eff: u8) -> Option<(u8, u8)> {
+        let n = self.replay_dispatch_len;
+        for i in 0..n {
+            let s = self.replay_dispatch[i];
+            if s[0] == part && s[1] == eff {
+                self.replay_dispatch_len = n - 1;
+                self.replay_dispatch[i] = self.replay_dispatch[n - 1];
+                return Some((s[2], s[3]));
+            }
+        }
+        None
     }
 
     /// Looper record gate (Source toggle): in Mix source (default) every
@@ -2539,8 +2586,8 @@ impl SynthEngine {
             // Драм-события (бывший тег 254) больше не пишутся в лупер —
             // ударку реплеит сетка секвенсора.
             let looper_events = self.looper.tick();
-            for &(note, vel, part_id) in &looper_events {
-                if note == 0 && vel == 0 && part_id == 255 { break; }
+            for &(eff, vel, part_id) in &looper_events {
+                if eff == 0 && vel == 0 && part_id == 255 { break; }
                 let pi = part_id as usize;
                 if self.parts.get(pi).map(|p| !p.enabled).unwrap_or(true) { continue; }
                 // TECHDEBT #32: в событиях записана ЭФФЕКТИВНАЯ высота
@@ -2549,8 +2596,33 @@ impl SynthEngine {
                 // прибавят его, звучащая высота = записанная при любой
                 // смене октавы после записи (и посреди реплея). Кламп на
                 // краях 0/127 — обычная сатурация диапазона.
+                // TECHDEBT #33 (юзер, 2026-12, live report): смена октавы
+                // МЕЖДУ on и off одной реплей-ноты декомпенсировала off
+                // ПО-НОВОМУ: raw'_off ≠ raw'_on — голос не находился и
+                // висел после отпускания клавиши. Поэтому raw' и SF2-ключ
+                // вычисляются на ON и запоминаются в replay_dispatch; OFF
+                // диспатчит ЗАПОМНЕННЫЕ величины (голос released, звучащая
+                // высота удержанной ноты дрейфует с transpose — внутренняя
+                // транспозиция парта, канонично для DAW).
                 let tr_now = self.parts[pi].transpose as i16;
-                let note = (note as i16 - tr_now).clamp(0, 127) as u8;
+                let (note, sf2_key) = if vel > 0 {
+                    let raw = (eff as i16 - tr_now).clamp(0, 127) as u8;
+                    let key = if self.parts[pi].sf2_mode {
+                        (raw as i16 + tr_now).clamp(0, 127) as u8
+                    } else { raw };
+                    self.replay_dispatch_store(part_id, eff, raw, key);
+                    (raw, key)
+                } else if let Some(pair) = self.replay_dispatch_take(part_id, eff) {
+                    pair
+                } else {
+                    // Сиротский off (запись началась посреди ноты, карта
+                    // переполнилась) — прежняя per-event декомпенсация.
+                    let raw = (eff as i16 - tr_now).clamp(0, 127) as u8;
+                    let key = if self.parts[pi].sf2_mode {
+                        (raw as i16 + tr_now).clamp(0, 127) as u8
+                    } else { raw };
+                    (raw, key)
+                };
                 // root_on/root_off latch (Bass-режим) на реплее видит
                 // декомпенсированный raw, а не физическую клавишу записи —
                 // реплей и не есть физическая клавиша; on/off пары
@@ -2560,16 +2632,15 @@ impl SynthEngine {
                     if vel > 0 { self.route_note_on(pi, note, vel); }
                     else { self.route_note_off(pi, note); }
                 } else if let Some(part) = self.parts.get_mut(pi) {
-                    let transposed = (note as i16 + part.transpose as i16).clamp(0, 127) as u8;
                     if vel > 0 {
                         if part.sf2_mode {
-                            self.sampler.note_on(pi, transposed, vel);
+                            self.sampler.note_on(pi, sf2_key, vel);
                         } else {
                             part.note_on(note, vel); // raw: part transposes internally
                         }
                     } else {
                         if part.sf2_mode {
-                            self.sampler.note_off(pi, transposed);
+                            self.sampler.note_off(pi, sf2_key);
                         } else {
                             part.note_off(note); // raw: part matches by src_note
                         }
