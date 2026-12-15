@@ -334,8 +334,9 @@ pub fn connect_by_name(
 /// появлении/уходе ЛЮБОГО sequencer-клиента (USB-MIDI, BT-MIDI от bluetoothd,
 /// виртуальные порты). Каждое событие hotplug → сигнал в GUI-канал.
 /// Канон вместо опроса list_ports (a2jmidid, PipeWire a2j так же).
-/// Петля самособытий: события от СВОЕГО клиента игнорируются (source ==
-/// own client). Умерший seq-клиент: пересоздать подписку (2 с backoff).
+/// Петля самособытий: события от СВОЕГО клиента игнорируются (клиент в
+/// data.addr, source announce-событий всегда (0,1)). Умерший seq-клиент:
+/// пересоздать подписку (2 с backoff на open-fail и на Err).
 /// GUI-канал умер (приложение закрывается) — send игнорируется.
 #[cfg(target_os = "linux")]
 pub fn spawn_announce_watcher(tx: std::sync::mpsc::Sender<()>) {
@@ -369,7 +370,9 @@ pub fn spawn_announce_watcher(tx: std::sync::mpsc::Sender<()>) {
                     continue;
                 }
             };
-            // Секвенсор умер (Err) — выход во внешний loop: пересоздать подписку.
+            // Секвенсор умер (Err) — выход во внешний loop: пересоздать
+            // подписку; sleep страхует от hot-loop при аномалии.
+            std::thread::sleep(std::time::Duration::from_secs(2));
             while let Ok(ev) = seq.input().event_input() {
                 use alsa::seq::EventType::*;
                 // Фильтр самособытий: клиент события в ДАННЫХ
