@@ -159,6 +159,10 @@ pub(super) struct Part {
     /// здесь: новая нота глушит предыдущую (#55-фидбек «моно не реагирует
     /// на SF2»).
     pub(super) sf2_mono_stack: Vec<(u8, u8)>,
+    /// SF2: transposed pitch, на котором raw-клавиша ЗВУЧИТ (fix: смена
+    /// transpose при зажатой клавише давала off на другой высоте — голос
+    /// висел вечно). 0xFFFF = нет записи (off по текущей transpose).
+    pub(super) sf2_key_at_on: [u16; 128],
     /// Part ignores incoming Pitch Bend (TECHDEBT #55) — чужие контроллеры
     /// шлют мусорный PB, слои не должны дёргаться.
     pub(super) ignore_pb: bool,
@@ -227,6 +231,7 @@ impl Part {
             alt_bipolar: 1.0, alt_unipolar: 1.0, release_vel: 0.0,
             sustained_notes: [false; 128],
             sf2_mono_stack: Vec::new(),
+            sf2_key_at_on: [0xFFFF; 128],
             keys_down: [false; 128],
             note_mode: NOTE_MODE_POLY, root_held: [false; 128], root_active: None,
             fs_mute: false,

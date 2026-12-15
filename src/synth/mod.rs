@@ -539,12 +539,28 @@ impl SynthEngine {
     /// and the panic paths (CC120/123, AllNotesOff, SetArpParams-off) so the
     /// SF2 gate voice always gets a matching off, transposed like its on.
     fn dispatch_arp_note_off(&mut self, off: u8) {
-        for (i, part) in self.parts.iter_mut().enumerate() {
-            if !part.enabled { continue; }
-            let transposed = (off as i16 + part.transpose as i16).clamp(0, 127) as u8;
-            if part.sf2_mode { self.sampler.note_off(i, transposed); }
-            else { part.note_off(off); } // raw: part matches by src_note
+        for i in 0..self.parts.len() {
+            if !self.parts[i].enabled { continue; }
+            if self.parts[i].sf2_mode {
+                let key = self.sf2_off_key(i, off);
+                self.sampler.note_off(i, key);
+                self.sf2_off_clear(i, off);
+            }
+            else { self.parts[i].note_off(off); } // raw: part matches by src_note
         }
+    }
+
+    /// SF2: pitch, на котором raw ЗВУЧИТ — сохранённый при note-on; без
+    /// записи (0xFFFF) — по текущей transpose (старое поведение).
+    fn sf2_off_key(&self, i: usize, raw: u8) -> u8 {
+        let p = &self.parts[i];
+        let s = p.sf2_key_at_on[raw as usize];
+        if s != 0xFFFF { s as u8 }
+        else { (raw as i16 + p.transpose as i16).clamp(0, 127) as u8 }
+    }
+
+    fn sf2_off_clear(&mut self, i: usize, raw: u8) {
+        self.parts[i].sf2_key_at_on[raw as usize] = 0xFFFF;
     }
 
     /// Shared part note-on dispatch: range/velocity gate, note-mode gate
@@ -574,15 +590,26 @@ impl SynthEngine {
             if mono && self.parts[i].note_mode == crate::synth::NOTE_MODE_POLY {
                 // Last-note priority (канон Moog/SoS): стек зажатых клавиш,
                 // звучит последняя; заглушаем предыдущую звучащую
-                let part = &mut self.parts[i];
-                part.sf2_mono_stack.retain(|&(n, _)| n != raw);
-                if let Some(&(prev, _)) = part.sf2_mono_stack.last() {
-                    self.sampler.note_off(i, tr(prev));
+                let prev = {
+                    let part = &mut self.parts[i];
+                    part.sf2_mono_stack.retain(|&(n, _)| n != raw);
+                    part.sf2_mono_stack.last().map(|&(prev, _)| prev)
+                };
+                if let Some(prev) = prev {
+                    let key = self.sf2_off_key(i, prev);
+                    self.sampler.note_off(i, key);
+                    self.sf2_off_clear(i, prev);
                 }
-                part.sf2_mono_stack.push((raw, velocity));
+                self.parts[i].sf2_mono_stack.push((raw, velocity));
             }
-            if let Some(old) = release { self.sampler.note_off(i, tr(old)); }
-            self.sampler.note_on(i, tr(note), velocity);
+            if let Some(old) = release {
+                let key = self.sf2_off_key(i, old);
+                self.sampler.note_off(i, key);
+                self.sf2_off_clear(i, old);
+            }
+            let key = tr(note);
+            self.sampler.note_on(i, key, velocity);
+            self.parts[i].sf2_key_at_on[raw as usize] = key as u16;
         } else {
             if let Some(old) = release {
                 // The replaced root leaves outright: a bass layer must not
@@ -605,22 +632,28 @@ impl SynthEngine {
     /// key is up; re-key-on-release blocks are gone (release never
     /// re-detects, arranger-bass canon).
     fn route_note_off(&mut self, i: usize, raw: u8) {
-        let (sf2_mode, transpose, gated) = {
+        let (sf2_mode, gated) = {
             let p = &self.parts[i];
-            (p.sf2_mode, p.transpose, p.note_mode != NOTE_MODE_POLY)
+            (p.sf2_mode, p.note_mode != NOTE_MODE_POLY)
         };
         let next_root = self.parts[i].root_off(raw);
-        let tr = |n: u8| (n as i16 + transpose as i16).clamp(0, 127) as u8;
         if sf2_mode {
             if gated {
                 match next_root {
                     RootOff::Latch => { return; } // корень звучит — off подавлен
                     RootOff::Release { note } => {
-                        self.sampler.note_off(i, tr(note));
+                        let key = self.sf2_off_key(i, note);
+                        self.sampler.note_off(i, key);
+                        self.sf2_off_clear(i, note);
                         return;
                     }
                     // POLY/ghost/arp — обычный off по raw.
-                    RootOff::Pass => { self.sampler.note_off(i, tr(raw)); return; }
+                    RootOff::Pass => {
+                        let key = self.sf2_off_key(i, raw);
+                        self.sampler.note_off(i, key);
+                        self.sf2_off_clear(i, raw);
+                        return;
+                    }
                 }
             }
             // Last-note priority: отпустили звучащую клавишу — вернуться к
@@ -629,18 +662,29 @@ impl SynthEngine {
             let (mono, vel) = { let p = &self.parts[i];
                 (p.params.play_mode as u8 == 1 || p.params.play_mode as u8 == 2, p.last_velocity) };
             if mono {
-                let part = &mut self.parts[i];
-                let had = part.sf2_mono_stack.iter().any(|&(n, _)| n == raw);
-                part.sf2_mono_stack.retain(|&(n, _)| n != raw);
-                self.sampler.note_off(i, tr(raw));
+                let (had, top) = {
+                    let part = &mut self.parts[i];
+                    let had = part.sf2_mono_stack.iter().any(|&(n, _)| n == raw);
+                    part.sf2_mono_stack.retain(|&(n, _)| n != raw);
+                    (had, part.sf2_mono_stack.last().copied())
+                };
+                let key = self.sf2_off_key(i, raw);
+                self.sampler.note_off(i, key);
+                self.sf2_off_clear(i, raw);
                 if had {
-                    if let Some(&(top, top_vel)) = part.sf2_mono_stack.last() {
-                        self.sampler.note_on(i, tr(top), if top_vel > 0 { top_vel } else { (vel * 127.0) as u8 });
+                    if let Some((top, top_vel)) = top {
+                        // Ретриг по ВЫСОТЕ НАЖАТИЯ top: octave сменился —
+                        // текущая transpose дала бы ноту на чужой высоте
+                        // (и несимметричный off потом).
+                        let top_key = self.sf2_off_key(i, top);
+                        self.sampler.note_on(i, top_key, if top_vel > 0 { top_vel } else { (vel * 127.0) as u8 });
                     }
                 }
                 return;
             }
-            self.sampler.note_off(i, tr(raw));
+            let key = self.sf2_off_key(i, raw);
+            self.sampler.note_off(i, key);
+            self.sf2_off_clear(i, raw);
         } else {
             match next_root {
                 // Корень звучит — off raw подавлен целиком. keys_down[raw]

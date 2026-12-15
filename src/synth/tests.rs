@@ -1124,6 +1124,34 @@ fn root_octave_narrow_split_edge() {
     assert_eq!(part.root_active, Some(62));
 }
 
+// ── SF2 off по высоте НАЖАТИЯ (смена octave при зажатой клавише) ──
+
+#[test]
+fn sf2_off_matches_pitch_at_on_across_transpose_change() {
+    // Регресс (юзер, 2026-12-15): смена octave при зажатой клавише SF2-парта
+    // отправляла note-off по НОВОЙ transpose — matching off не приходил,
+    // голос сэмплера висел вечно (ключ отпущен, сустейн поднят — нота звучит).
+    let mut e = SynthEngine::new(48000.0);
+    e.parts[0].sf2_mode = true;
+    assert!(e.route_note_on(0, 60, 100));
+    assert_eq!(e.parts[0].sf2_key_at_on[60], 60, "on must record the sounding pitch");
+    let _ = e.handle_control(ControlEvent::SetPartTranspose { part: 0, semitones: 12 });
+    e.route_note_off(0, 60);
+    assert_eq!(e.parts[0].sf2_key_at_on[60], 0xFFFF,
+        "off must be dispatched via the stored at-on pitch and clear the entry");
+}
+
+#[test]
+fn sf2_off_without_prior_on_falls_back_to_current_transpose() {
+    // Off без записи (чужой off/после panic) — старое поведение: по текущей
+    // transpose. Не должен читать мусор и глушить чужую высоту.
+    let mut e = SynthEngine::new(48000.0);
+    e.parts[0].sf2_mode = true;
+    assert_eq!(e.parts[0].sf2_key_at_on[40], 0xFFFF);
+    e.route_note_off(0, 40);
+    assert_eq!(e.parts[0].sf2_key_at_on[40], 0xFFFF);
+}
+
 // ── Per-part sustain (Sus checkbox, TC1) ───────────────────────
 
 #[test]
