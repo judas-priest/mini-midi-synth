@@ -393,7 +393,8 @@ impl App {
                 selected_host_idx: c.host_idx,
                 selected_sample_rate: c.config.audio.sample_rate,
                 selected_buffer_size: c.config.audio.buffer_size,
-                ports_selected: c.config.midi.port_names.clone(),
+                selected_midi_port: c.config.midi.port_names.first().cloned(),
+                selected_footswitch_port: c.config.midi.port_names.get(1).cloned(),
                 is_jack: c.is_jack,            },
             drum_seq_ui: DrumSeqUi {
                 show_drums: false,

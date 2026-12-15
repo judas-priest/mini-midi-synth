@@ -765,23 +765,52 @@ impl App {
                 ui.add_space(theme::SP_LG);
                 ui.heading("MIDI");
 
-                // Мультипорт: чекбокс-список всех входов — клавиатура и
-                // футсвич подключаются ОДНОВРЕМЕННО. Клик = toggle + apply.
-                ui.label("Ports:");
-                let ports = self.settings_audio_ui.midi_port_names.clone();
-                if ports.is_empty() {
+                // Два dropdown'а (привычный вид старого «Port:»): клавиатура
+                // и футсвич подключаются ОДНОВРЕМЕННО (мультипорт-бэкенд).
+                // Клавиатура → port_names[0], футсвич → port_names[1].
+                // Смена = diff-коннект через apply_midi_changes.
+                let kb_before = self.settings_audio_ui.selected_midi_port.clone();
+                let fs_before = self.settings_audio_ui.selected_footswitch_port.clone();
+                if self.settings_audio_ui.midi_port_names.is_empty() {
                     ui.colored_label(theme::TEXT_SECONDARY, "(no MIDI inputs found)");
                 }
-                for name in ports {
-                    let mut on = self.settings_audio_ui.ports_selected.contains(&name);
-                    if ui.checkbox(&mut on, &name).changed() {
-                        if on {
-                            self.settings_audio_ui.ports_selected.push(name.clone());
-                        } else {
-                            self.settings_audio_ui.ports_selected.retain(|p| *p != name);
-                        }
-                        self.apply_midi_changes();
-                    }
+                egui::Grid::new("midi_settings")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("MIDI In:");
+                        let kb_label = kb_before.clone().unwrap_or_else(|| "(none)".to_string());
+                        egui::ComboBox::from_id_salt("midi_port")
+                            .selected_text(&kb_label)
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                let none_val: Option<String> = None;
+                                ui.selectable_value(&mut self.settings_audio_ui.selected_midi_port, none_val, "(none)");
+                                for name in &self.settings_audio_ui.midi_port_names {
+                                    ui.selectable_value(&mut self.settings_audio_ui.selected_midi_port, Some(name.clone()), name.as_str());
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Footswitch MIDI In:");
+                        let fs_label = fs_before.clone().unwrap_or_else(|| "(none)".to_string());
+                        egui::ComboBox::from_id_salt("fs_midi_port")
+                            .selected_text(&fs_label)
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                let none_val: Option<String> = None;
+                                ui.selectable_value(&mut self.settings_audio_ui.selected_footswitch_port, none_val, "(none)");
+                                for name in &self.settings_audio_ui.midi_port_names {
+                                    ui.selectable_value(&mut self.settings_audio_ui.selected_footswitch_port, Some(name.clone()), name.as_str());
+                                }
+                            });
+                        ui.end_row();
+                    });
+                let midi_sel_changed =
+                    self.settings_audio_ui.selected_midi_port != kb_before
+                    || self.settings_audio_ui.selected_footswitch_port != fs_before;
+                if midi_sel_changed {
+                    self.apply_midi_changes();
                 }
 
                 ui.horizontal(|ui| {
@@ -1000,11 +1029,17 @@ impl App {
         self.settings_audio_ui.show_settings = open;
     }
 
-    /// Diff по чекбоксам портов: новые выбранные — connect, убранные — drop
-    /// (замыкание удаляет коннект из слот-карты lib.rs). Итог пишется в
-    /// config.midi.port_names и зеркалится в midi_connected_ports.
+    /// Diff по двум dropdown'ам (клавиатура/футсвич): новые выбранные —
+    /// connect, убранные — drop (замыкание удаляет коннект из слот-карты
+    /// lib.rs). Итог пишется в config.midi.port_names (клавиатура = слот 0,
+    /// футсвич = слот 1) и зеркалится в midi_connected_ports. Дубль одного
+    /// порта в обоих dropdown'ах коннектится один раз.
     pub(super) fn apply_midi_changes(&mut self) {
-        let selected = self.settings_audio_ui.ports_selected.clone();
+        let kb = self.settings_audio_ui.selected_midi_port.clone();
+        let fs = self.settings_audio_ui.selected_footswitch_port.clone();
+        let mut selected: Vec<String> = Vec::new();
+        if let Some(p) = kb { selected.push(p); }
+        if let Some(p) = fs { if !selected.contains(&p) { selected.push(p); } }
         let mut connected = self.settings_audio_ui.midi_connected_ports.clone();
 
         // Убранные порты: закрыть их коннекты.

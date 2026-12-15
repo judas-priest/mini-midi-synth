@@ -188,8 +188,10 @@ pub struct SettingsAudioUi {
     pub selected_host_idx: usize,
     pub selected_sample_rate: u32,
     pub selected_buffer_size: u32,
-    /// Мультипорт: отмеченные чекбоксы портов.
-    pub ports_selected: Vec<String>,
+    /// Клавиатура (dropdown «MIDI In») → config.midi.port_names[0].
+    pub selected_midi_port: Option<String>,
+    /// Футсвич (dropdown «Footswitch MIDI In») → port_names[1].
+    pub selected_footswitch_port: Option<String>,
     pub is_jack: bool,
 }
 
