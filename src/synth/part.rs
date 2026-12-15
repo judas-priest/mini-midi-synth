@@ -705,7 +705,7 @@ impl Part {
         self.root_active = None;
     }
 
-    /// fs-mute (double-tap D): естественно затухает — голоса в release-
+    /// fs-mute (футсвич A+B): естественно затухает — голоса в release-
     /// огибающие + гейт новых нот (см. fs_mute в route_note_on). ОТДЕЛЬНО от
     /// part.mute/mute_gain (те — 5ms-микс с мгновенной тишиной; blast radius
     /// GUI/preset не задет). SamplerEngine параметр: SF2-release идёт через

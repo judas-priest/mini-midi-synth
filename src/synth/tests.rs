@@ -2321,7 +2321,7 @@ fn program_change_applies_macros_and_arp() {
     assert_eq!(e.parts[0].params.arp_gate, 0.8, "PC must swap part params");
 }
 
-// ── Footswitch CC 80-83 + double-tap D mute (plan 2026-12-04-footswitch) ──
+// ── Footswitch CC 80-83 + A+B overlap mute (plan 2026-12-04-footswitch) ──
 
 const FS_SR: f32 = 48_000.0;
 const FS_BLOCK: usize = 64;
@@ -2429,55 +2429,41 @@ fn fs_ch9_guarded_from_footswitch_ccs() {
     // Негатив: drum-канал (ch9) не управляет — гвард ch9 раньше перехвата.
     e.handle_event(MidiEvent::ControlChange { channel: 9, cc: 80, value: 127 });
     assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0);
-    // CC84 больше не действие (mute = double-tap D) — и на ch9 тем более.
+    // CC84 больше не действие (mute = A+B overlap) — и на ch9 тем более.
     e.handle_event(MidiEvent::ControlChange { channel: 9, cc: 84, value: 127 });
     assert!(!e.parts[0].fs_mute, "ch9 CC84 must not toggle fs_mute");
 }
 
 #[test]
-fn fs_double_tap_d_toggles_mute() {
-    // Спека (юзер-решение 2026-12-15, live report): второй тап D в окне
-    // 450 мс = mute toggle. Семантика «octave up + mute»: octave от
-    // первого тапа ОСТАЁТСЯ (реальное действие), мьют-тап октаву не
-    // stepping-ит. Третий пресс начинает новую пару.
+fn fs_ab_overlap_toggles_mute_and_reverts_rec() {
+    // Спека (юзер-решение 2026-12-04): B press ПОКА A держится = mute
+    // toggle + откат REC, вызванного этим же нажатием A.
     let mut e = SynthEngine::new(FS_SR);
-    fs_run(&mut e, 10); // samples_played > 0 (sentinel 0 = пары нет)
-    // Тап 1 = назначенное действие (Oct Up по умолчанию), пара армится.
-    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 127 });
-    assert_eq!(e.parts[0].transpose, 12, "first tap = real octave up");
-    assert!(!e.parts[0].fs_mute, "single tap must not mute");
-    // Тап 2 через ~133 мс (в окне 450 мс) = mute toggle, без octave.
-    fs_run(&mut e, 100); // 6400 сэмплов ≈ 133 мс
-    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 127 });
-    assert!(e.parts[0].fs_mute, "second tap within window = mute");
-    assert_eq!(e.parts[0].transpose, 12, "mute tap must not step octave again");
-    // Третий пресс — новая пара: octave up, мьют не трогается.
-    fs_run(&mut e, 100);
-    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 127 });
-    assert_eq!(e.parts[0].transpose, 24, "first tap of a new pair = octave up");
-    assert!(e.parts[0].fs_mute, "first tap of a new pair must not toggle mute");
-    // Второй тап новой пары — unmute.
-    fs_run(&mut e, 100);
-    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 127 });
-    assert!(!e.parts[0].fs_mute, "second tap of the new pair unmutes");
-    assert_eq!(e.parts[0].transpose, 24);
-    // Release — no-op.
-    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 0 });
-    assert!(!e.parts[0].fs_mute, "release must not toggle mute");
-}
-
-#[test]
-fn fs_two_taps_far_apart_no_mute() {
-    // Негатив: 700 мс между тапами — вне окна 450 мс: два octave up,
-    // мьюта нет.
-    let mut e = SynthEngine::new(FS_SR);
-    fs_run(&mut e, 10);
-    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 127 });
-    assert_eq!(e.parts[0].transpose, 12);
-    fs_run(&mut e, 525); // 33600 сэмплов = 700 мс
-    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 127 });
-    assert_eq!(e.parts[0].transpose, 24, "far tap = second octave step");
-    assert!(!e.parts[0].fs_mute, "no mute outside the double-tap window");
+    let _ = e.handle_control(ControlEvent::DrumSetMetronome { on: false });
+    let _ = e.handle_control(ControlEvent::MasterPlay);
+    fs_run(&mut e, fs_steps(5));
+    // A press → quantized REC arm (дефолтная раскладка).
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1,
+        "A press arms REC");
+    // B press, пока A держится → mute on, REC откачен.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!(e.parts[0].fs_mute, "overlap must toggle fs_mute on");
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0,
+        "REC armed by this A press must be reverted");
+    // Release в обратном порядке — mute и REC не трогаются.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 0 });
+    assert!(e.parts[0].fs_mute, "release must not toggle mute");
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0);
+    // Повторный overlap → unmute; REC снова армится и откатывается.
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 127 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
+    assert!(!e.parts[0].fs_mute, "second overlap must unmute");
+    assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 0,
+        "second overlap must revert REC again");
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 });
+    e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 0 });
 }
 
 #[test]
@@ -2491,7 +2477,7 @@ fn fs_single_a_is_rec_only() {
         "A press alone arms REC");
     assert!(!e.parts[0].fs_mute, "mute must not engage on a plain A press");
     e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 80, value: 0 });
-    // B press уже после отпускания A — одиночный B = просто tap.
+    // B press уже ПОСЛЕ отпускания A — это не overlap.
     e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 81, value: 127 });
     assert!(!e.parts[0].fs_mute, "B after A release must not mute");
     assert_eq!(e.master_rec_state_atom().load(std::sync::atomic::Ordering::Relaxed), 1,

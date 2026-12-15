@@ -165,9 +165,6 @@ pub(crate) use events::{RootDecision, RootOff};
 pub(crate) use events::{effective_mw, effective_pb};
 
 pub const BLOCK_SIZE: usize = 32;
-/// Окно двойного тапа D (мьют): второй пресс D в пределах 450 мс от
-/// первого = mute toggle (юзер 2026-12-15).
-const FS_DOUBLE_TAP_MS: u64 = 450;
 
 mod part;
 pub use part::MAX_PARTS;
@@ -308,12 +305,14 @@ pub struct SynthEngine {
     /// ControlEvent::SetFootswitchActions (config на GUI-потоке, читать
     /// оттуда с RT нельзя). Индексы = CC 80-83, значения — FS_*-id.
     fs_actions: [u8; 4],
-    /// Mute = DOUBLE-TAP D (юзер-решение 2026-12-15, live report: A+B
-    /// overlap механически недостижим — тап педалью это press+release
-    /// ~100 мс, «A держится, пока нажата B» не случается никогда).
-    /// samples_played последнего одиночного D-пресса; 0 = пары нет
-    /// (третий пресс после мьюта начинает новую пару).
-    fs_d_last_press: u64,
+    /// Mute = A+B overlap (юзер-решение 2026-12-04): механически
+    /// одновременных нажатий не бывает, детект = B нажата ПОКА A держится.
+    /// held-трекинг по press (v>=64) / release (v<64).
+    fs_a_held: bool,
+    fs_b_held: bool,
+    /// Последний A-пресс выполнил FS_REC (arm/close). Нужен для отката REC
+    /// при overlap-муте: если A переназначен — откатывать нечего.
+    fs_a_fired_rec: bool,
     /// Счётчик проигранных сэмплов (RT-время для tap tempo; Instant на RT
     /// не нужен — счётчик детерминирован в тестах).
     samples_played: u64,
@@ -424,7 +423,9 @@ impl SynthEngine {
             seq_drum_active: 0,
             // Дефолт раскладки: A=Rec, B=Tap Tempo, C=Oct Down, D=Oct Up.
             fs_actions: [FS_REC, FS_TAP_TEMPO, FS_OCT_DOWN, FS_OCT_UP],
-            fs_d_last_press: 0,
+            fs_a_held: false,
+            fs_b_held: false,
+            fs_a_fired_rec: false,
             samples_played: 0,
             tap_last: 0,
             tap_armed: false,
@@ -559,7 +560,7 @@ impl SynthEngine {
             (p.sf2_mode, p.transpose, p.min_note, p.max_note, p.vel_min, p.vel_max)
         };
         if raw < lo || raw > hi || velocity < vmin || velocity > vmax { return false; }
-        // fs-mute (double-tap D): центральный гейт — покрывает живую игру,
+        // fs-mute (футсвич A+B): центральный гейт — покрывает живую игру,
         // арп и секвencer (все ноты идут через route_note_on).
         if self.parts[i].fs_mute { return false; }
         let RootDecision::Sound { release, note } = self.parts[i].root_on(raw) else { return false };
@@ -1358,34 +1359,59 @@ impl SynthEngine {
                 // GUI-фидбека — осознанно (CC-learn на drum-канале не фича).
                 if channel == 9 { return; }
                 // FootCtrlPlus (юзер 2026-12-04): CC 80-83 — действия ногой.
-                // Mute = DOUBLE-TAP D (юзер-решение 2026-12-15, live report:
-                // A+B overlap недостижим ногами — тап педалью это
-                // press+release ~100 мс, пересечения нажатий не бывает).
-                // Семантика принятая: первый тап D выполняет назначенное
-                // действие (обычно Oct Up) и армит пару; второй тап в окне
-                // FS_DOUBLE_TAP_MS = mute toggle (октава первого тапа
-                // ОСТАЁТСЯ — «octave up + mute» комбо, осознанно); третий
-                // пресс начинает новую пару. CC84 больше НЕ перехватывается
-                // — уходит в cc_map. Перехват ДО cc_map/learn/CC1-4 (CC80-83
-                // как mod-источники отключены — намеренно). press (value>=64)
-                // = действие.
+                // Mute = A+B overlap (юзер-решение 2026-12-04: без комбо CC84
+                // в приложении M-Vave; механически одновременных нажатий не
+                // бывает — детект = B нажата ПОКА A держится). CC84 больше НЕ
+                // перехватывается — уходит в cc_map (юзер может легально
+                // забиндить CC84 в параметр). Перехват ДО cc_map/learn/CC1-4
+                // (CC80-83 как mod-источники отключены — намеренно). press
+                // (value>=64) = действие, release — только held-трекинг.
                 if (80..=83).contains(&cc) {
                     let press = value >= 64;
                     match cc {
-                        83 => {
+                        80 => {
                             if press {
-                                let now = self.samples_played;
-                                let window = (FS_DOUBLE_TAP_MS as f32 * self.sample_rate / 1000.0) as u64;
-                                let paired = self.fs_d_last_press != 0
-                                    && now - self.fs_d_last_press <= window;
-                                if paired {
+                                if self.fs_b_held {
+                                    // A при зажатой B = mute; назначенное
+                                    // действие НЕ выполняется. Если A-пресс
+                                    // успел армить REC — откат вторым toggle.
                                     self.fs_toggle_mute();
-                                    self.fs_d_last_press = 0; // третья пара — заново
+                                    if self.fs_a_fired_rec {
+                                        self.master_toggle_record();
+                                        self.fs_a_fired_rec = false;
+                                    }
                                 } else {
-                                    self.fs_run_action(3);
-                                    self.fs_d_last_press = now;
+                                    // Откат REC возможен только если этот
+                                    // пресс реально выполнял FS_REC.
+                                    if self.fs_actions[0] == FS_REC { self.fs_a_fired_rec = true; }
+                                    self.fs_run_action(0);
+                                }
+                            } else {
+                                self.fs_a_fired_rec = false;
+                            }
+                            self.fs_a_held = press;
+                        }
+                        81 => {
+                            if press {
+                                if self.fs_a_held {
+                                    // B при зажатой A = mute, tap не
+                                    // выполняется; REC, арченный этим же
+                                    // A-прессом, откатывается. Цена
+                                    // случайного A-пресса: если граница
+                                    // паттерна успела пройти между нажатиями,
+                                    // quantized close ставит finish_pending —
+                                    // пустой луп закроется на следующей
+                                    // границе (осознанный компромисс).
+                                    self.fs_toggle_mute();
+                                    if self.fs_a_fired_rec {
+                                        self.master_toggle_record();
+                                        self.fs_a_fired_rec = false;
+                                    }
+                                } else {
+                                    self.fs_run_action(1);
                                 }
                             }
+                            self.fs_b_held = press;
                         }
                         _ => {
                             if press { self.fs_run_action((cc - 80) as usize); }
