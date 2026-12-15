@@ -2425,11 +2425,32 @@ fn fs_cc82_83_transpose_active_part() {
 
 #[test]
 fn fs_cc_octave_targets_active_part() {
+    // Юзер 2026-12-15: октавные кнопки двигают ВСЮ клавиатуру (канон
+    // аппаратных синтов), не один слой — все включённые парты, у каждого
+    // свой клэмп −24..24.
     let mut e = SynthEngine::new(FS_SR);
     e.active_part.store(1, std::sync::atomic::Ordering::Relaxed);
+    e.parts[0].enabled = true;
+    e.parts[1].enabled = true;
     e.handle_event(MidiEvent::ControlChange { channel: 0, cc: 82, value: 127 });
-    assert_eq!(e.parts[1].transpose, -12, "active part transposed");
-    assert_eq!(e.parts[0].transpose, 0, "other part untouched");
+    assert_eq!(e.parts[1].transpose, -12, "enabled part transposed");
+    assert_eq!(e.parts[0].transpose, -12, "other enabled part transposed too");
+
+    // Выключенный парт не двигается.
+    let mut e2 = SynthEngine::new(FS_SR);
+    e2.parts[0].enabled = true;
+    e2.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 127 });
+    assert_eq!(e2.parts[0].transpose, 12, "enabled part transposed");
+    assert_eq!(e2.parts[1].transpose, 0, "disabled part untouched");
+
+    // Клэмп per-part: у парта уже +24 — остаётся, сосед доезжает до +12.
+    let mut e3 = SynthEngine::new(FS_SR);
+    e3.parts[0].enabled = true;
+    e3.parts[1].enabled = true;
+    e3.parts[0].transpose = 24;
+    e3.handle_event(MidiEvent::ControlChange { channel: 0, cc: 83, value: 127 });
+    assert_eq!(e3.parts[0].transpose, 24, "clamp −24..24 per part");
+    assert_eq!(e3.parts[1].transpose, 12);
 }
 
 #[test]

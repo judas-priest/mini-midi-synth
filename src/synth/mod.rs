@@ -909,13 +909,15 @@ impl SynthEngine {
     /// N целых циклов паттерна (сколько сыграл). Everything else (stopped
     /// sequencer, Steps=1, overdub from Playing, disarming) — прежнее
     /// немедленное поведение (Bars свободного режима не трогаются).
-    /// Футсвич Oct Down/Up: ABSOLUTE SetPartTranspose на активный парт
-    /// (transpose ± 12, клэмп −24..24 в i16-арифметике — i8-переполнение
-    /// паникует в debug при hand-edited state). GUI-канон −24..=24.
+    /// Футсвич Oct Down/Up: transpose ± 12 на ВСЕ включённые парты (канон
+    /// аппаратных синтов — октавные кнопки двигают всю клавиатуру, а не один
+    /// слой; юзер 2026-12-15). У каждого парта свой клэмп −24..24 в
+    /// i16-арифметике (i8-переполнение паникует в debug). GUI-канон
+    /// −24..=24; слайдер парта покажет сдвиг после обновления фидбека.
     fn footswitch_transpose(&mut self, delta: i16) {
-        let part = self.active_part.load(std::sync::atomic::Ordering::Relaxed) as usize;
-        let cur = self.parts.get(part).map(|l| l.transpose);
-        if let Some(cur) = cur {
+        for part in 0..self.parts.len() {
+            if !self.parts[part].enabled { continue; }
+            let cur = self.parts[part].transpose;
             let next = (cur as i16 + delta).clamp(-24, 24) as i8;
             // handle_control #[must_use]: возврат (RT-путь) игнорируем явно.
             let _ = self.handle_control(ControlEvent::SetPartTranspose { part, semitones: next });
