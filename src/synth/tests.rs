@@ -580,6 +580,47 @@ fn dispatch_arp_note_off_releases_dsp_voice_with_transpose_set() {
     );
 }
 
+// ── PartTranspose feedback (octave indicator, footswitch CC82/83) ──
+
+#[test]
+fn set_part_transpose_pushes_part_transpose_feedback() {
+    let mut e = SynthEngine::new(48000.0);
+    let (tx, mut rx) = rtrb::RingBuffer::<ParamFeedback>::new(16);
+    e.set_feedback_tx(tx);
+
+    let _ = e.handle_control(ControlEvent::SetPartTranspose { part: 0, semitones: -12 });
+    // #[must_use] return: RT path ignores it explicitly (footswitch canon).
+    let _ = e.handle_control(ControlEvent::SetPartTranspose { part: 1, semitones: 7 });
+
+    let mut seen_parts = Vec::new();
+    while let Ok(fb) = rx.pop() {
+        if let ParamFeedback::PartTranspose { part, semitones } = fb {
+            seen_parts.push((part, semitones));
+        }
+    }
+    assert!(
+        seen_parts.contains(&(0, -12)),
+        "no PartTranspose{{0, -12}} in feedback ring: {seen_parts:?}"
+    );
+    assert!(
+        seen_parts.contains(&(1, 7)),
+        "no PartTranspose{{1, 7}} in feedback ring: {seen_parts:?}"
+    );
+}
+
+#[test]
+fn set_part_transpose_out_of_range_part_pushes_no_feedback() {
+    let mut e = SynthEngine::new(48000.0);
+    let (tx, mut rx) = rtrb::RingBuffer::<ParamFeedback>::new(16);
+    e.set_feedback_tx(tx);
+
+    let _ = e.handle_control(ControlEvent::SetPartTranspose { part: 99, semitones: -12 });
+    assert!(
+        rx.pop().is_err(),
+        "out-of-range part must not push PartTranspose feedback"
+    );
+}
+
 // ── Root-only mode (TECHDEBT #6) ───────────────────────────────
 
 fn note_mode_engine(mode: u8) -> SynthEngine {

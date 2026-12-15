@@ -551,6 +551,8 @@ impl App {
                 undo_stack: std::collections::VecDeque::new(),
                 redo_stack: Vec::new(),
                 seq_target_atom: c.handles.seq_target_atom,
+                octave_display: 0,
+                octave_flash_until: None,
             },
             audio_reconnect_ui: AudioReconnectUi {
                 audio_disconnected: c.audio_disconnected.clone(),
@@ -865,6 +867,25 @@ impl eframe::App for App {
                     self.settings_audio_ui.midi_connected_ports.join(" + ")
                 };
                 ui.label(format!("MIDI: {midi_status}"));
+
+                // Octave indicator: transpose of the active part as octaves
+                // (footswitch CC82/83 shifts it ±12 with no other feedback —
+                // user live report 2026-12-04). Always visible, dim; flashes
+                // strong/warn for 600 ms after a change.
+                {
+                    let oct = self.transport_ui.octave_display / 12;
+                    let flashing = self.transport_ui.octave_flash_until
+                        .map(|t| std::time::Instant::now() < t)
+                        .unwrap_or(false);
+                    let sign = if oct > 0 { "+" } else { "" };
+                    let mut text = egui::RichText::new(format!("Oct {sign}{oct}"));
+                    text = if flashing {
+                        text.strong().color(theme::TEXT_WARN)
+                    } else {
+                        text.weak().color(ui.visuals().text_color().gamma_multiply(0.55))
+                    };
+                    ui.label(text);
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // (#44) индикатор редактируемой шкалы: авто-скрытие через
@@ -2245,6 +2266,10 @@ impl App {
     fn set_active_part(&mut self, part: usize) {
         self.core_state_ui.active_part = part;
         self.core_state_ui.active_part_atom.store(part as u8, std::sync::atomic::Ordering::Relaxed);
+        // Octave badge follows the active part: resync from the GUI mirror
+        // (no flash — a part switch is not a transpose change).
+        self.transport_ui.octave_display = self.core_state_ui.parts[part].transpose;
+        self.transport_ui.octave_flash_until = None;
     }
 
     fn send_part_range(&mut self, part: usize) {

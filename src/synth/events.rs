@@ -363,4 +363,7 @@ pub enum ParamFeedback {
     /// SysEx navigate button press/release.
     NavigatePress,
     NavigateRelease,
+    /// Part transpose changed (footswitch Oct Down/Up, GUI slider, undo…)
+    /// — octave indicator in the GUI top bar. Copy payload, RT-safe push.
+    PartTranspose { part: usize, semitones: i8 },
 }

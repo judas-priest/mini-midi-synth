@@ -442,6 +442,21 @@ impl App {
                     ParamFeedback::PickupDone { key } => {
                         self.core_state_ui.pickup_indicators.remove(key);
                     }
+                    ParamFeedback::PartTranspose { part, semitones } => {
+                        // Octave indicator: track the ACTIVE part only
+                        // (footswitch CC82/83 act on it; row edits of other
+                        // parts must not disturb the badge). Flash 600 ms on
+                        // a visible change.
+                        if part == self.core_state_ui.active_part {
+                            if self.transport_ui.octave_display != semitones {
+                                self.transport_ui.octave_flash_until = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(600),
+                                );
+                            }
+                            self.transport_ui.octave_display = semitones;
+                        }
+                    }
                     ParamFeedback::NavigatePress => {
                         self.led_ui.nav_press_time = Some(std::time::Instant::now());
                     }

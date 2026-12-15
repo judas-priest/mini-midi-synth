@@ -169,6 +169,13 @@ pub struct TransportUi {
     pub redo_stack: Vec<PartUndoSnapshot>,
     /// 0 = SEQ buttons → drums, 1 = SEQ buttons → looper
     pub seq_target_atom: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// Transpose of the ACTIVE part (semitones), last seen via
+    /// ParamFeedback::PartTranspose — octave badge in the top bar. Resynced
+    /// from the GUI mirror on part switch (see set_active_part).
+    pub octave_display: i8,
+    /// While Some and in the future, the badge renders strong/warn (600 ms
+    /// flash after a transpose change).
+    pub octave_flash_until: Option<std::time::Instant>,
 }
 
 /// Audio/MIDI device settings dialog state.

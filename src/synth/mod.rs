@@ -1778,7 +1778,15 @@ impl SynthEngine {
                 // stay releasable across the change. SF2 voices transpose
                 // engine-side and are covered by the state-change drains
                 // (SetPartSf2Mode/ProgramChange/panic) — no extra action here.
-                if let Some(l) = self.parts.get_mut(part) { l.transpose = semitones; }
+                if let Some(l) = self.parts.get_mut(part) {
+                    l.transpose = semitones;
+                    // Feedback for the GUI octave indicator: covers ALL
+                    // transpose sources (footswitch CC82/83, slider, undo).
+                    // Lock-free ring — same RT-safe pattern as DrumPatternsSync.
+                    if let Some(ref mut tx) = self.feedback_tx {
+                        let _ = tx.push(ParamFeedback::PartTranspose { part, semitones });
+                    }
+                }
             }
             ControlEvent::SetPartMono { part, mono } => {
                 if let Some(l) = self.parts.get_mut(part) {
